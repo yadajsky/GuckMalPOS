@@ -71,7 +71,7 @@ function createLocalSeedState() {
     'กระปุกบิสคอฟ': { brand: 'cheesecake', cat: 'pack', row: 15, price: 55, batch: 50, unit: 'pc', cost: 1.10 }
   };
 
-  return { menu, ing, sales: [], cancelled: [], set: { ...DEFAULT_SETTINGS }, inv: [] };
+  return { menu, ing, sales: [], cancelled: [], set: { ...DEFAULT_SETTINGS }, inv: [], stock: {}, purchases: [] };
 }
 
 function loadLocalDB() {
@@ -83,6 +83,8 @@ function loadLocalDB() {
         parsed.cancelled = parsed.cancelled || [];
         parsed.inv = parsed.inv || [];
         parsed.sales = parsed.sales || [];
+        parsed.stock = parsed.stock || {};
+        parsed.purchases = parsed.purchases || [];
         return parsed;
       }
     }
@@ -107,11 +109,32 @@ function checkLocalEditAllowed(db, id) {
   }
 }
 
+function applyLocalStockDeltas(db, deltas, sign) {
+  if (!deltas || typeof deltas !== 'object') return;
+  db.stock = db.stock || {};
+  const nowStr = new Date().toLocaleString('sv', { timeZone: 'Asia/Bangkok' });
+  Object.entries(deltas).forEach(([name, rawQty]) => {
+    const delta = (+rawQty || 0) * sign;
+    if (!delta) return;
+    const ingEntry = db.ing[name];
+    if (!db.stock[name] && ingEntry) {
+      db.stock[name] = { brand: ingEntry.brand, qty: 0, unit: ingEntry.unit || 'g', packSize: ingEntry.batch || 1000, avgCost: ingEntry.cost || 0, updated: nowStr };
+    }
+    if (db.stock[name]) {
+      db.stock[name].qty = Math.round((db.stock[name].qty + delta) * 100) / 100;
+      db.stock[name].updated = nowStr;
+    }
+  });
+}
+
 const LocalAPI = {
   getState: () => loadLocalDB(),
-  saveOrder: rows => {
+  saveOrder: (rows, stockDeltas) => {
     const db = loadLocalDB();
+    const orderId = rows[0] && rows[0][1];
+    if (orderId && db.sales.some(r => r[1] === orderId)) return true;
     db.sales.push(...rows);
+    applyLocalStockDeltas(db, stockDeltas, -1);
     saveLocalDB(db);
     return true;
   },
@@ -121,7 +144,7 @@ const LocalAPI = {
     saveLocalDB(db);
     return true;
   },
-  cancelOrder: (id, reason) => {
+  cancelOrder: (id, reason, stockDeltas) => {
     const db = loadLocalDB();
     const target = db.sales.filter(r => r[1] === id);
     if (!target.length) return false;
@@ -129,21 +152,82 @@ const LocalAPI = {
     const nowStr = new Date().toLocaleString('sv', { timeZone: 'Asia/Bangkok' });
     target.forEach(r => db.cancelled.push([nowStr, reason || 'Cancelled by user', ...r]));
     db.sales = db.sales.filter(r => r[1] !== id);
+    applyLocalStockDeltas(db, stockDeltas, +1);
     saveLocalDB(db);
     return true;
   },
-  restoreOrder: id => {
+  restoreOrder: (id, stockDeltas) => {
     const db = loadLocalDB();
     db.cancelled.filter(r => r[3] === id).forEach(r => db.sales.push(r.slice(2)));
     db.cancelled = db.cancelled.filter(r => r[3] !== id);
+    applyLocalStockDeltas(db, stockDeltas, -1);
     saveLocalDB(db);
     return true;
   },
-  replaceOrder: (id, rows) => {
+  replaceOrder: (id, rows, stockDeltas) => {
     const db = loadLocalDB();
     checkLocalEditAllowed(db, id);
     db.sales = db.sales.filter(r => r[1] !== id);
     db.sales.push(...rows);
+    applyLocalStockDeltas(db, stockDeltas, -1);
+    saveLocalDB(db);
+    return true;
+  },
+  logPurchase: (brand, name, packs, totalPaid, note) => {
+    const db = loadLocalDB();
+    db.stock = db.stock || {};
+    db.purchases = db.purchases || [];
+    const ingEntry = db.ing[name] || { brand, batch: 1000, unit: 'g', cost: 0 };
+    const packSize = (db.stock[name] && db.stock[name].packSize) || ingEntry.batch || 1000;
+    const oldQty = (db.stock[name] && db.stock[name].qty) || 0;
+    const oldCost = (db.stock[name] && db.stock[name].avgCost) || ingEntry.cost || 0;
+    const qtyAdded = (+packs) * packSize;
+    const effectiveOld = Math.max(0, oldQty);
+    const newQty = Math.round((oldQty + qtyAdded) * 100) / 100;
+    const denom = effectiveOld + qtyAdded;
+    const newAvgCost = denom > 0 ? ((effectiveOld * oldCost) + (+totalPaid)) / denom : ((+totalPaid) / qtyAdded);
+    const nowStr = new Date().toLocaleString('sv', { timeZone: 'Asia/Bangkok' });
+
+    db.stock[name] = { brand, qty: newQty, unit: ingEntry.unit || 'g', packSize, avgCost: newAvgCost, updated: nowStr };
+    if (db.ing[name]) {
+      db.ing[name].cost = newAvgCost;
+      db.ing[name].price = Math.round(newAvgCost * (db.ing[name].batch || 1) * 100) / 100;
+    }
+    db.purchases.push([nowStr, name, +packs, qtyAdded, ingEntry.unit || 'g', +totalPaid, newAvgCost, note || '', brand]);
+    saveLocalDB(db);
+    return { qty: newQty, avgCost: newAvgCost, price: db.ing[name] ? db.ing[name].price : 0 };
+  },
+  adjustStock: (brand, name, newQty) => {
+    const db = loadLocalDB();
+    db.stock = db.stock || {};
+    const ingEntry = db.ing[name] || { brand, batch: 1000, unit: 'g', cost: 0 };
+    const nowStr = new Date().toLocaleString('sv', { timeZone: 'Asia/Bangkok' });
+    db.stock[name] = {
+      brand,
+      qty: Math.round((+newQty) * 100) / 100,
+      unit: ingEntry.unit || 'g',
+      packSize: (db.stock[name] && db.stock[name].packSize) || ingEntry.batch || 1000,
+      avgCost: (db.stock[name] && db.stock[name].avgCost) || ingEntry.cost || 0,
+      updated: nowStr
+    };
+    saveLocalDB(db);
+    return true;
+  },
+  bulkAdjustStock: (brand, stockMap) => {
+    const db = loadLocalDB();
+    db.stock = db.stock || {};
+    const nowStr = new Date().toLocaleString('sv', { timeZone: 'Asia/Bangkok' });
+    Object.entries(stockMap || {}).forEach(([name, rawQty]) => {
+      const ingEntry = db.ing[name] || { brand, batch: 1000, unit: 'g', cost: 0 };
+      db.stock[name] = {
+        brand,
+        qty: Math.round((+rawQty || 0) * 100) / 100,
+        unit: ingEntry.unit || 'g',
+        packSize: (db.stock[name] && db.stock[name].packSize) || ingEntry.batch || 1000,
+        avgCost: (db.stock[name] && db.stock[name].avgCost) || ingEntry.cost || 0,
+        updated: nowStr
+      };
+    });
     saveLocalDB(db);
     return true;
   },

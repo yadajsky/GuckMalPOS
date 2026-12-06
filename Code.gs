@@ -6,6 +6,8 @@ const CH = ['chicken', 'cheesecake'];
 const MH = ['Menu', 'Type', 'InStore', 'Delivery', 'Image', 'Food', 'Pack', 'Steps', 'Shopee'];
 const IH = ['Date', 'Item', 'Amount'];
 const SH = ['Date', 'Order', 'Brand', 'Item', 'Sauces', 'Qty', 'Channel', 'UnitPrice', 'Free', 'Gross', 'Discount', 'Extra', 'GP', 'NetRevenue', 'Cost', 'Profit'];
+const STKH = ['Ingredient', 'StockQty', 'Unit', 'PackSize', 'AvgUnitCost', 'LastUpdated'];
+const PURH = ['Date', 'Ingredient', 'Packs', 'QtyAdded', 'Unit', 'TotalPaid', 'UnitCostAfter', 'Note'];
 const CH_CANCEL = ['CancelledAt', 'Reason'].concat(SH);
 const DEF = {
   gp: 0.321,
@@ -93,8 +95,8 @@ function include(filename) {
 // Whitelist of functions the frontend is allowed to call via doPost.
 const ALLOWED_FN = [
   'getState', 'saveOrder', 'deleteOrder', 'cancelOrder', 'replaceOrder',
-  'restoreOrder', 'saveIng', 'addIng', 'saveSet', 'addMenu', 'updateMenu',
-  'addInvest', 'delInvest', 'savePrice'
+  'restoreOrder', 'saveIng', 'addIng', 'logPurchase', 'adjustStock', 'bulkAdjustStock',
+  'saveSet', 'addMenu', 'updateMenu', 'addInvest', 'delInvest', 'savePrice'
 ];
 
 function doPost(e) {
@@ -271,7 +273,7 @@ function getState() {
     if (cached) return JSON.parse(cached);
   } catch (e) {}
 
-  const o = { menu: [], ing: {}, sales: [], set: {}, inv: [], cancelled: [] };
+  const o = { menu: [], ing: {}, sales: [], set: {}, inv: [], cancelled: [], stock: {}, purchases: [] };
   CH.forEach(b => {
     const s = ss_(b);
 
@@ -339,6 +341,32 @@ function getState() {
         }
       });
     }
+
+    const stkSheet = s.getSheetByName('POS_Stock');
+    if (stkSheet) {
+      stkSheet.getDataRange().getValues().slice(1).forEach((r, i) => {
+        if (r[0]) {
+          o.stock[r[0]] = {
+            brand: b,
+            row: i + 2,
+            qty: +r[1] || 0,
+            unit: r[2] || 'g',
+            packSize: +r[3] || 1000,
+            avgCost: +r[4] || (o.ing[r[0]] ? o.ing[r[0]].cost : 0),
+            updated: dt_(r[5], b) || ''
+          };
+        }
+      });
+    }
+
+    const purSheet = s.getSheetByName('POS_Purchases');
+    if (purSheet) {
+      purSheet.getDataRange().getValues().slice(1).forEach(r => {
+        if (r[1]) {
+          o.purchases.push([dt_(r[0], b), r[1], +r[2] || 0, +r[3] || 0, r[4] || 'g', +r[5] || 0, +r[6] || 0, r[7] || '', b]);
+        }
+      });
+    }
   });
 
   const setSheet = ss_('chicken').getSheetByName('POS_Settings');
@@ -358,19 +386,75 @@ function getState() {
   return o;
 }
 
-function saveOrder(rows) {
-  requireArray_(rows, 'rows');
-  CH.forEach(b => {
-    const mine = rows.filter(r => r[2] === b);
-    if (mine.length) {
-      const t = tab_(b, 'POS_Sales', SH);
-      const n = t.getLastRow() + 1;
-      t.getRange(n, 1, mine.length, 1).setNumberFormat('@');
-      t.getRange(n, 1, mine.length, SH.length).setValues(mine);
+function applyStockDeltas_(brand, deltas, sign) {
+  if (!deltas || typeof deltas !== 'object') return;
+  const entries = Object.entries(deltas).filter(([, v]) => +v !== 0);
+  if (!entries.length) return;
+
+  const s = ss_(brand);
+  const stkSheet = tab_(brand, 'POS_Stock', STKH);
+  const costSheet = s.getSheetByName('Cost');
+  const costMap = {};
+  if (costSheet) {
+    costSheet.getDataRange().getValues().slice(1).forEach(r => {
+      if (r[0]) costMap[r[0]] = { batch: +r[2] || 1, unit: r[3] || 'unit', cost: +r[4] || (+r[1] / (+r[2] || 1)) };
+    });
+  }
+
+  const vals = stkSheet.getDataRange().getValues();
+  const rowMap = {};
+  for (let i = 1; i < vals.length; i++) {
+    if (vals[i][0]) rowMap[vals[i][0]] = { row: i + 1, qty: +vals[i][1] || 0 };
+  }
+  const nowStr = Utilities.formatDate(new Date(), 'Asia/Bangkok', 'yyyy-MM-dd HH:mm:ss');
+
+  entries.forEach(([name, rawQty]) => {
+    const delta = (+rawQty || 0) * sign;
+    if (!delta) return;
+    const info = costMap[name] || { batch: 1000, unit: 'g', cost: 0 };
+    if (rowMap[name]) {
+      const nextQty = Math.round((rowMap[name].qty + delta) * 100) / 100;
+      stkSheet.getRange(rowMap[name].row, 2).setValue(nextQty);
+      stkSheet.getRange(rowMap[name].row, 6).setValue(nowStr);
+      rowMap[name].qty = nextQty;
+    } else if (costMap[name]) {
+      const nextQty = Math.round(delta * 100) / 100;
+      stkSheet.appendRow([name, nextQty, info.unit, info.batch, info.cost, nowStr]);
     }
   });
-  clearCache_();
-  return true;
+}
+
+function saveOrder(rows, stockDeltas) {
+  requireArray_(rows, 'rows');
+  const lock = LockService.getScriptLock();
+  lock.waitLock(5000);
+  try {
+    const orderId = rows[0] && rows[0][1];
+    if (orderId) {
+      for (let bi = 0; bi < CH.length; bi++) {
+        const t = ss_(CH[bi]).getSheetByName('POS_Sales');
+        if (!t) continue;
+        const existing = t.getDataRange().getValues();
+        for (let i = 1; i < existing.length; i++) {
+          if (existing[i][1] === orderId) return true; // Idempotent guard against double-clicks
+        }
+      }
+    }
+    CH.forEach(b => {
+      const mine = rows.filter(r => r[2] === b);
+      if (mine.length) {
+        const t = tab_(b, 'POS_Sales', SH);
+        const n = t.getLastRow() + 1;
+        t.getRange(n, 1, mine.length, 1).setNumberFormat('@');
+        t.getRange(n, 1, mine.length, SH.length).setValues(mine);
+        if (stockDeltas) applyStockDeltas_(b, stockDeltas, -1);
+      }
+    });
+    clearCache_();
+    return true;
+  } finally {
+    lock.releaseLock();
+  }
 }
 
 function deleteOrder(id) {
@@ -427,7 +511,7 @@ function checkOrderEditAllowed_(id) {
   }
 }
 
-function cancelOrder(id, reason) {
+function cancelOrder(id, reason, stockDeltas) {
   requireString_(String(id), 'Order ID');
   checkOrderEditAllowed_(id);
   const nowStr = Utilities.formatDate(new Date(), 'Asia/Bangkok', 'yyyy-MM-dd HH:mm:ss');
@@ -450,13 +534,14 @@ function cancelOrder(id, reason) {
       cTab.getRange(n, 1, toArchive.length, 1).setNumberFormat('@');
       cTab.getRange(n, 3, toArchive.length, 1).setNumberFormat('@');
       cTab.getRange(n, 1, toArchive.length, CH_CANCEL.length).setValues(toArchive);
+      if (stockDeltas) applyStockDeltas_(b, stockDeltas, +1);
     }
   });
   clearCache_();
   return true;
 }
 
-function restoreOrder(id) {
+function restoreOrder(id, stockDeltas) {
   requireString_(String(id), 'Order ID');
   CH.forEach(b => {
     const cTab = ss_(b).getSheetByName('POS_Cancelled');
@@ -474,18 +559,174 @@ function restoreOrder(id) {
       const n = sTab.getLastRow() + 1;
       sTab.getRange(n, 1, toRestore.length, 1).setNumberFormat('@');
       sTab.getRange(n, 1, toRestore.length, SH.length).setValues(toRestore);
+      if (stockDeltas) applyStockDeltas_(b, stockDeltas, -1);
     }
   });
   clearCache_();
   return true;
 }
 
-function replaceOrder(id, rows) {
+function replaceOrder(id, rows, stockDeltas) {
   requireString_(String(id), 'Order ID');
   requireArray_(rows, 'rows');
-  checkOrderEditAllowed_(id);
-  deleteOrder(id);
-  return saveOrder(rows);
+  const lock = LockService.getScriptLock();
+  lock.waitLock(5000);
+  try {
+    checkOrderEditAllowed_(id);
+    deleteOrder(id);
+    CH.forEach(b => {
+      const mine = rows.filter(r => r[2] === b);
+      if (mine.length) {
+        const t = tab_(b, 'POS_Sales', SH);
+        const n = t.getLastRow() + 1;
+        t.getRange(n, 1, mine.length, 1).setNumberFormat('@');
+        t.getRange(n, 1, mine.length, SH.length).setValues(mine);
+        if (stockDeltas) applyStockDeltas_(b, stockDeltas, -1);
+      }
+    });
+    clearCache_();
+    return true;
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function logPurchase(brand, name, packs, totalPaid, note) {
+  requireBrand_(brand);
+  requireString_(name, 'Ingredient name');
+  requireNumber_(+packs, 'Packs');
+  requireNumber_(+totalPaid, 'Total paid');
+  if (+packs <= 0) throw new Error('Packs must be greater than 0');
+
+  const s = ss_(brand);
+  const costSheet = s.getSheetByName('Cost');
+  let batch = 1000, unit = 'g', oldCost = 0, costRow = -1;
+  if (costSheet) {
+    const cVals = costSheet.getDataRange().getValues();
+    for (let i = 1; i < cVals.length; i++) {
+      if (cVals[i][0] === name) {
+        costRow = i + 1;
+        batch = +cVals[i][2] || 1000;
+        unit = cVals[i][3] || 'g';
+        oldCost = +cVals[i][4] || (+cVals[i][1] / batch);
+        break;
+      }
+    }
+  }
+
+  const stkSheet = tab_(brand, 'POS_Stock', STKH);
+  const sVals = stkSheet.getDataRange().getValues();
+  let stkRow = -1, oldQty = 0, packSize = batch;
+  for (let i = 1; i < sVals.length; i++) {
+    if (sVals[i][0] === name) {
+      stkRow = i + 1;
+      oldQty = +sVals[i][1] || 0;
+      packSize = +sVals[i][3] || batch;
+      if (+sVals[i][4] > 0) oldCost = +sVals[i][4];
+      break;
+    }
+  }
+
+  const qtyAdded = (+packs) * packSize;
+  const effectiveOldQty = Math.max(0, oldQty);
+  const newTotalQty = oldQty + qtyAdded;
+  const denom = effectiveOldQty + qtyAdded;
+  const newAvgCost = denom > 0 ? ((effectiveOldQty * oldCost) + (+totalPaid)) / denom : ((+totalPaid) / qtyAdded);
+  const nowStr = Utilities.formatDate(new Date(), 'Asia/Bangkok', 'yyyy-MM-dd HH:mm:ss');
+
+  if (stkRow > 0) {
+    stkSheet.getRange(stkRow, 2).setValue(Math.round(newTotalQty * 100) / 100);
+    stkSheet.getRange(stkRow, 5).setValue(newAvgCost);
+    stkSheet.getRange(stkRow, 6).setValue(nowStr);
+  } else {
+    stkSheet.appendRow([name, Math.round(newTotalQty * 100) / 100, unit, packSize, newAvgCost, nowStr]);
+  }
+
+  if (costRow > 0 && costSheet) {
+    costSheet.getRange(costRow, 2).setValue(Math.round(newAvgCost * batch * 100) / 100);
+    const cCell = costSheet.getRange(costRow, 5);
+    if (!cCell.getFormula()) cCell.setValue(newAvgCost);
+  }
+
+  const purSheet = tab_(brand, 'POS_Purchases', PURH);
+  purSheet.appendRow([nowStr, name, +packs, qtyAdded, unit, +totalPaid, newAvgCost, note || '']);
+  clearCache_();
+  return { qty: Math.round(newTotalQty * 100) / 100, avgCost: newAvgCost, price: Math.round(newAvgCost * batch * 100) / 100 };
+}
+
+function adjustStock(brand, name, newQty) {
+  requireBrand_(brand);
+  requireString_(name, 'Ingredient name');
+  requireNumber_(+newQty, 'Stock quantity');
+  const s = ss_(brand);
+  const costSheet = s.getSheetByName('Cost');
+  let batch = 1000, unit = 'g', cost = 0;
+  if (costSheet) {
+    const cVals = costSheet.getDataRange().getValues();
+    for (let i = 1; i < cVals.length; i++) {
+      if (cVals[i][0] === name) {
+        batch = +cVals[i][2] || 1000;
+        unit = cVals[i][3] || 'g';
+        cost = +cVals[i][4] || (+cVals[i][1] / batch);
+        break;
+      }
+    }
+  }
+  const stkSheet = tab_(brand, 'POS_Stock', STKH);
+  const sVals = stkSheet.getDataRange().getValues();
+  const nowStr = Utilities.formatDate(new Date(), 'Asia/Bangkok', 'yyyy-MM-dd HH:mm:ss');
+  for (let i = 1; i < sVals.length; i++) {
+    if (sVals[i][0] === name) {
+      stkSheet.getRange(i + 1, 2).setValue(+newQty);
+      stkSheet.getRange(i + 1, 6).setValue(nowStr);
+      clearCache_();
+      return true;
+    }
+  }
+  stkSheet.appendRow([name, +newQty, unit, batch, cost, nowStr]);
+  clearCache_();
+  return true;
+}
+
+function bulkAdjustStock(brand, stockMap) {
+  requireBrand_(brand);
+  if (!stockMap || typeof stockMap !== 'object') throw new Error('Invalid stockMap');
+  const s = ss_(brand);
+  const costSheet = s.getSheetByName('Cost');
+  const costInfo = {};
+  if (costSheet) {
+    costSheet.getDataRange().getValues().slice(1).forEach(r => {
+      if (r[0]) {
+        const b = +r[2] || 1000;
+        costInfo[r[0]] = { batch: b, unit: r[3] || 'g', cost: +r[4] || (+r[1] / b) };
+      }
+    });
+  }
+  const stkSheet = tab_(brand, 'POS_Stock', STKH);
+  const sVals = stkSheet.getDataRange().getValues();
+  const rowMap = {};
+  for (let i = 1; i < sVals.length; i++) {
+    if (sVals[i][0]) rowMap[sVals[i][0]] = i + 1;
+  }
+  const nowStr = Utilities.formatDate(new Date(), 'Asia/Bangkok', 'yyyy-MM-dd HH:mm:ss');
+  const toAppend = [];
+
+  Object.entries(stockMap).forEach(([name, rawQty]) => {
+    const qty = Math.round((+rawQty || 0) * 100) / 100;
+    const info = costInfo[name] || { batch: 1000, unit: 'g', cost: 0 };
+    if (rowMap[name]) {
+      stkSheet.getRange(rowMap[name], 2).setValue(qty);
+      stkSheet.getRange(rowMap[name], 6).setValue(nowStr);
+    } else {
+      toAppend.push([name, qty, info.unit, info.batch, info.cost, nowStr]);
+    }
+  });
+  if (toAppend.length) {
+    const n = stkSheet.getLastRow() + 1;
+    stkSheet.getRange(n, 1, toAppend.length, STKH.length).setValues(toAppend);
+  }
+  clearCache_();
+  return true;
 }
 
 function saveIng(brand, name, price) {

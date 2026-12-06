@@ -93,6 +93,69 @@ const roundTo9 = v => (!v || v <= 0) ? 0 : Math.max(9, Math.round((v - 9) / 10) 
 const tf = l => l.sauces.includes('ทาร์ทาร์ซอส') ? (isDel() ? S.set.tartar_dl : S.set.tartar_in) : 0;
 const unitP = l => (l.ov != null && l.ov !== '') ? +l.ov : pf(l) + tf(l);
 
+const PIECE_TO_GRAMS = {
+  'เนื้อสะโพกไก่กรอบ': { 1: 92, 2: 186.9 },
+  'ไก่ป๊อบ': { 1: 12, 7: 83.9, 8: 96.9 },
+  'นักเก็ต': { 1: 21.7, 5: 103.3, 6: 124.2, 8: 167.1 },
+  'ชังกี้ไบท์': { 1: 15, 5: 77.2, 7: 107.3, 8: 123 },
+  'Chicky Stick': { 1: 15, 5: 75.8, 6: 89.2, 7: 103, 8: 117 }
+};
+
+function calcStockUsageForLine(l, map) {
+  const qty = +l.qty || 1;
+  [...parsePairs(l.food), ...parsePairs(l.pack)].forEach(([n, q]) => {
+    map[n] = (map[n] || 0) + q * qty;
+  });
+  if (l.sauces && l.sauces.length) {
+    const perSauce = 50 / l.sauces.length;
+    l.sauces.forEach(s => { map[s] = (map[s] || 0) + perSauce * qty; });
+  }
+}
+
+function calcCartStockUsage() {
+  const map = {};
+  cart.forEach(l => calcStockUsageForLine(l, map));
+  return map;
+}
+
+function calcOrderRowsUsage(orderRows) {
+  const map = {};
+  orderRows.forEach(r => {
+    const m = S.menu.find(y => y.name === r[3] && y.brand === r[2]);
+    if (!m) return;
+    const sauces = r[4] ? String(r[4]).split('+').filter(Boolean) : [];
+    calcStockUsageForLine({ ...m, qty: +r[5] || 1, sauces }, map);
+  });
+  return map;
+}
+
+function diffStockUsage(newMap, oldMap) {
+  const out = {};
+  const keys = new Set([...Object.keys(newMap), ...Object.keys(oldMap)]);
+  keys.forEach(k => {
+    const d = Math.round(((newMap[k] || 0) - (oldMap[k] || 0)) * 100) / 100;
+    if (d !== 0) out[k] = d;
+  });
+  return out;
+}
+
+function applyOptimisticStock(deltas, sign) {
+  if (!S.stock) S.stock = {};
+  const nowStr = new Date().toLocaleString('sv', { timeZone: 'Asia/Bangkok' });
+  Object.entries(deltas || {}).forEach(([name, rawQty]) => {
+    const d = (+rawQty || 0) * sign;
+    if (!d) return;
+    const ingEntry = S.ing[name];
+    if (!S.stock[name] && ingEntry) {
+      S.stock[name] = { brand: ingEntry.brand, qty: 0, unit: ingEntry.unit || 'g', packSize: ingEntry.batch || 1000, avgCost: ingEntry.cost || 0, updated: nowStr };
+    }
+    if (S.stock[name]) {
+      S.stock[name].qty = Math.round((S.stock[name].qty + d) * 100) / 100;
+      S.stock[name].updated = nowStr;
+    }
+  });
+}
+
 function unitC(l) {
   if (l.fc != null) return l.fc;
   const baseCost = [...parsePairs(l.food), ...parsePairs(l.pack)].reduce((a, [n, q]) => a + q * ic(n), 0);
@@ -390,7 +453,7 @@ function vOrder() {
         <div id="custBox" style="margin-top:14px"></div>
       </div>
 
-      <div>
+      <div id="posCartPanel">
         ${lastBanner}
         <div class="panel" style="${editId ? 'border:2px solid var(--accent);' : ''}">
           <div class="panel-header">
@@ -432,14 +495,35 @@ function vOrder() {
             <tr><td><b>Estimated Net Profit</b></td><td class="big-num ${t.p < 0 ? 'neg' : 'pos'}">฿${f2(t.p)}</td></tr>
           </table>
 
-          <button class="btn btn-primary" style="width:100%;margin-top:14px;padding:12px;font-size:15px" onclick="checkout()" ${cart.length ? '' : 'disabled'}>
+          <button id="checkoutSubmitBtn" class="btn btn-primary" style="width:100%;margin-top:14px;padding:12px;font-size:15px" onclick="checkout()" ${cart.length ? '' : 'disabled'}>
             ${editId ? '💾 Update Submitted Order' : '✅ Submit & Save Order'}
           </button>
         </div>
 
         ${renderTimeline()}
       </div>
+    </div>
+
+    <!-- Phone Sticky Bottom Order Bar -->
+    <div id="mobileOrderBar" class="mobile-order-bar">
+      <div style="min-width:0">
+        <div style="font-size:12.5px;font-weight:700;color:var(--ink);white-space:nowrap;overflow:hidden;text-overflow:ellipsis">
+          ${editId ? `✏️ Editing #${esc(editId)}` : `🛒 ${cart.reduce((a, x) => a + (+x.qty || 1), 0)} item(s)`} · <b>฿${f2(t.net)}</b>
+        </div>
+        <div style="font-size:11px;color:var(--ink-muted)">
+          ${ch ? `${esc(ch)} · Profit ฿${f2(t.p)}` : 'Select channel in Step 1'}
+        </div>
+      </div>
+      <div style="display:flex;gap:6px;flex-shrink:0">
+        <button type="button" class="btn btn-outline btn-sm" onclick="scrollToCartPanel()">Review ▲</button>
+        <button type="button" class="btn btn-primary btn-sm" onclick="checkout()" ${(cart.length && ch) ? '' : 'disabled'}>${editId ? 'Update ✓' : 'Submit ✓'}</button>
+      </div>
     </div>`;
+}
+
+function scrollToCartPanel() {
+  const el = $('posCartPanel');
+  if (el) el.scrollIntoView({ behavior: 'smooth', block: 'start' });
 }
 
 function renderCartLine(x, i) {
@@ -672,8 +756,70 @@ function discardEdit() {
   vOrder();
 }
 
+const SYNC_QUEUE_KEY = 'guckmal_pos_sync_queue_v1';
+let isSubmittingOrder = false;
+let isFlushingQueue = false;
+
+function loadSyncQueue() {
+  try { return JSON.parse(localStorage.getItem(SYNC_QUEUE_KEY) || '[]'); } catch { return []; }
+}
+function saveSyncQueue(q) {
+  try { localStorage.setItem(SYNC_QUEUE_KEY, JSON.stringify(q)); } catch {}
+  updateSyncPillStatus();
+}
+function updateSyncPillStatus() {
+  const q = loadSyncQueue();
+  const syncText = $('syncText');
+  const syncBtn = $('syncBtn');
+  if (!syncText) return;
+  if (isFlushingQueue || q.length > 0) {
+    if (syncBtn) syncBtn.classList.add('spinning');
+    syncText.textContent = q.length ? `Syncing (${q.length})…` : 'Syncing…';
+  } else {
+    if (syncBtn) syncBtn.classList.remove('spinning');
+    syncText.textContent = 'Sync';
+  }
+}
+
+async function flushSyncQueue() {
+  if (isFlushingQueue) return;
+  let q = loadSyncQueue();
+  if (!q.length) return;
+  isFlushingQueue = true;
+  updateSyncPillStatus();
+  try {
+    while (q.length > 0) {
+      const job = q[0];
+      if (job.type === 'replaceOrder') {
+        await call('replaceOrder', job.id, job.rows, job.stockDeltas);
+      } else if (job.type === 'cancelOrder') {
+        await call('cancelOrder', job.id, job.reason, job.stockDeltas);
+      } else if (job.type === 'restoreOrder') {
+        await call('restoreOrder', job.id, job.stockDeltas);
+      } else {
+        await call('saveOrder', job.rows, job.stockDeltas);
+      }
+      q = loadSyncQueue().slice(1);
+      saveSyncQueue(q);
+      lastSyncAt = Date.now();
+    }
+  } catch (e) {
+    console.warn('Background sync paused, will retry:', e);
+    if (typeof toast === 'function') toast('Saved locally — will sync to Sheet when online');
+  } finally {
+    isFlushingQueue = false;
+    updateSyncPillStatus();
+  }
+}
+
 async function checkout() {
+  if (isSubmittingOrder) return;
   if (!ch) return toast('⚠️ Please select a sales channel (Step 1) before saving the order');
+  if (!cart.length) return;
+
+  isSubmittingOrder = true;
+  if (document.activeElement && document.activeElement.blur) document.activeElement.blur();
+
   const t = calcCart();
   const wasEditing = !!editId;
   const id = editId || 'O' + Date.now().toString(36).toUpperCase();
@@ -683,16 +829,38 @@ async function checkout() {
     unitP(x.l), x.l.free ? 'FREE' : '', r2(x.g), r2(x.d), r2(x.e), r2(x.gp), r2(x.net), r2(x.c), r2(x.p)
   ]);
 
+  const newUsage = calcCartStockUsage();
+  const oldUsage = wasEditing ? calcOrderRowsUsage(S.sales.filter(x => x[1] === id)) : {};
+  const stockDeltas = wasEditing ? diffStockUsage(newUsage, oldUsage) : newUsage;
+
   try {
-    await (wasEditing ? call('replaceOrder', id, rows) : call('saveOrder', rows));
+    // 1. Instant local state & cache update (< 50ms)
+    if (wasEditing) {
+      S.sales = S.sales.filter(x => x[1] !== id);
+    }
+    S.sales.push(...rows);
+    applyOptimisticStock(stockDeltas, -1);
+    saveCachedLiveState(S);
+
+    // 2. Enqueue for immediate background sync to Google Sheets
+    const q = loadSyncQueue();
+    q.push({ type: wasEditing ? 'replaceOrder' : 'saveOrder', id, rows, stockDeltas });
+    saveSyncQueue(q);
+
     lastSubmittedOrder = { id, channel: ch, net: t.net, profit: t.p };
     cart = []; disc = 0; extra = 0; editId = null; editDate = null; ch = null;
-    toast(wasEditing ? `Order #${id} updated!` : `Order #${id} saved!`);
-    await refreshAndRender();
-  } catch (e) {
-    toast('Save failed: ' + e.message);
+    toast(wasEditing ? `✅ Order #${id} updated!` : `✅ Order #${id} saved!`);
+    draw();
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+
+    // 3. Flush to Google Sheets in the background without blocking UI
+    flushSyncQueue();
+  } finally {
+    isSubmittingOrder = false;
   }
 }
+
+setTimeout(() => { if (loadSyncQueue().length) flushSyncQueue(); }, 1200);
 
 // Custom Set Builder (-17% for 2 items, -15% for 3+ items, ending in 9)
 function openCustomSet() {
@@ -871,7 +1039,8 @@ function editOrder(id) {
     const m = S.menu.find(y => y.name === x[3] && y.brand === x[2]);
     const q = +x[5] || 1;
     return {
-      ...(m || { brand: x[2], name: x[3], type: 'custom', inn: 0, dl: 0, food: '', pack: '', steps: '', fc: (+x[14] || 0) / q }),
+      ...(m || { brand: x[2], name: x[3], type: 'custom', inn: 0, dl: 0, food: '', pack: '', steps: '' }),
+      fc: (+x[14] || 0) / q,
       qty: q, sauces: x[4] ? String(x[4]).split('+').filter(Boolean) : [], free: x[8] === 'FREE', ov: x[7]
     };
   });
@@ -902,28 +1071,47 @@ function promptCancelOrder(id) {
   </div>`;
 }
 
-async function confirmCancelOrder(id) {
+function confirmCancelOrder(id) {
   const reason = $('cancelReasonInput') ? $('cancelReasonInput').value.trim() : '';
+  const targetRows = S.sales.filter(x => x[1] === id);
+  const stockDeltas = calcOrderRowsUsage(targetRows);
+  const nowStr = new Date().toLocaleString('sv', { timeZone: 'Asia/Bangkok' });
+
+  // Instant local cancel + stock restore
   $('modalRoot').innerHTML = '';
-  try {
-    await call('cancelOrder', id, reason);
-    if (lastSubmittedOrder && lastSubmittedOrder.id === id) lastSubmittedOrder = null;
-    if (editId === id) discardEdit();
-    toast(`Order #${id} cancelled`);
-    await refreshAndRender();
-  } catch (e) {
-    toast('Cancel failed: ' + e.message);
-  }
+  targetRows.forEach(r => S.cancelled.push([nowStr, reason || 'Cancelled by user', ...r]));
+  S.sales = S.sales.filter(x => x[1] !== id);
+  applyOptimisticStock(stockDeltas, +1);
+  saveCachedLiveState(S);
+
+  const q = loadSyncQueue();
+  q.push({ type: 'cancelOrder', id, reason, stockDeltas });
+  saveSyncQueue(q);
+
+  if (lastSubmittedOrder && lastSubmittedOrder.id === id) lastSubmittedOrder = null;
+  if (editId === id) discardEdit();
+  toast(`✅ Order #${id} cancelled`);
+  draw();
+  flushSyncQueue();
 }
 
-async function restoreCancelled(id) {
-  try {
-    await call('restoreOrder', id);
-    toast(`Order #${id} restored to active sales`);
-    await refreshAndRender();
-  } catch (e) {
-    toast(e.message);
-  }
+function restoreCancelled(id) {
+  const restored = S.cancelled.filter(r => r[3] === id).map(r => r.slice(2));
+  const stockDeltas = calcOrderRowsUsage(restored);
+
+  // Instant local restore + stock deduction
+  S.sales.push(...restored);
+  S.cancelled = S.cancelled.filter(r => r[3] !== id);
+  applyOptimisticStock(stockDeltas, -1);
+  saveCachedLiveState(S);
+
+  const q = loadSyncQueue();
+  q.push({ type: 'restoreOrder', id, stockDeltas });
+  saveSyncQueue(q);
+
+  toast(`✅ Order #${id} restored to active sales`);
+  draw();
+  flushSyncQueue();
 }
 
 // ==================== 3. BUSINESS PERFORMANCE DASHBOARD ====================
@@ -1514,15 +1702,19 @@ function vMenu() {
           <div>In-Store Profit: <b class="${estInnProfit < 0 ? 'neg' : 'pos'}">฿${f2(estInnProfit)}</b></div>
           <div>Delivery Profit (after GP): <b class="${estDlProfit < 0 ? 'neg' : 'pos'}">฿${f2(estDlProfit)}</b></div>
         </div>
-        <button class="btn btn-primary" onclick="saveBuilderMenuItem()">${builderState.editRow ? '💾 Update Menu Item' : '✅ Save New Menu Item'}</button>
+        <button id="saveMenuBtn" class="btn btn-primary" onclick="saveBuilderMenuItem()">${builderState.editRow ? '💾 Update Menu Item' : '✅ Save New Menu Item'}</button>
       </div>
     </div>
 
     <div class="panel">
       <div class="panel-header">
-        <div><h3 style="margin:0">${meta.icon} ${meta.name} — Ingredients & Packaging Costs</h3><small style="color:var(--ink-muted)">Edit pack prices directly — menu COGS and margins update live</small></div>
+        <div><h3 style="margin:0">${meta.icon} ${meta.name} — Ingredients, Stock &amp; Promo Costs (WAC)</h3><small style="color:var(--ink-muted)">Log promo restocks for Weighted Average Cost (WAC) • Stock auto-deducts per order (1 pack = 1,000g)</small></div>
         <input type="search" placeholder="Search ${meta.short} materials…" value="${esc(ingSearch)}" oninput="ingSearch=this.value;vMenu()" style="width:260px">
       </div>
+      ${brand === 'chicken' ? `<div style="background:var(--bg);border:1px solid var(--border);border-radius:10px;padding:10px 12px;margin-bottom:14px;font-size:12px;color:var(--ink-muted)">
+        <b>📏 Piece → Gram Reference (1 pack = 1,000g):</b>
+        สะโพก: 1pc=92g, 2pc=186.9g · Pop: 1pc=12g, 7pc=83.9g, 8pc=96.9g · Nugget: 1pc=21.7g, 5pc=103.3g, 6pc=124.2g, 8pc=167.1g · ชังกี้: 1pc=15g, 5pc=77.2g, 7pc=107.3g, 8pc=123g · สติ๊ก: 1pc=15g, 5pc=75.8g, 6pc=89.2g, 7pc=103g, 8pc=117g
+      </div>` : ''}
       <div class="two-col">
         <div><h4 style="margin:0 0 8px;font-size:13.5px;color:var(--ink-muted)">🥩 Raw Ingredients (${sectionRaw.length})</h4>${sectionRaw.length ? sectionRaw.map(([n, v]) => renderIngCostRow(n, v)).join('') : '<div style="color:var(--ink-muted);font-size:13px">No matching items.</div>'}</div>
         <div><h4 style="margin:0 0 8px;font-size:13.5px;color:var(--ink-muted)">📦 Packaging & Utilities (${sectionPack.length})</h4>${sectionPack.length ? sectionPack.map(([n, v]) => renderIngCostRow(n, v)).join('') : '<div style="color:var(--ink-muted);font-size:13px">No matching items.</div>'}</div>
@@ -1538,6 +1730,7 @@ function vMenu() {
           <button class="btn btn-outline btn-sm" onclick="createNewIngredient()">+ Add Material</button>
         </div>
       </div>
+      ${renderRecentPurchasesSection(brand)}
     </div>`;
 }
 
@@ -1602,13 +1795,32 @@ async function saveBuilderMenuItem() {
   ];
 
   const fileInput = $('builderPhotoInput'), file = fileInput && fileInput.files && fileInput.files[0];
+  const saveBtn = $('saveMenuBtn');
+  if (saveBtn) { saveBtn.disabled = true; saveBtn.textContent = '⏳ Saving…'; }
+  if (document.activeElement && document.activeElement.blur) document.activeElement.blur();
+
   const sendPayload = async imgObj => {
+    const wasEdit = !!builderState.editRow;
+    const targetBrand = builderState.brand;
+    const targetRow = builderState.editRow;
     try {
-      await (builderState.editRow ? call('updateMenu', builderState.brand, builderState.editRow, rowArr, imgObj) : call('addMenu', builderState.brand, rowArr, imgObj));
-      toast(builderState.editRow ? 'Menu item updated!' : 'New menu item saved!');
+      await (wasEdit ? call('updateMenu', targetBrand, targetRow, rowArr, imgObj) : call('addMenu', targetBrand, rowArr, imgObj));
+      const imgUrl = (imgObj && imgObj.data) ? `data:${imgObj.mime || 'image/jpeg'};base64,${imgObj.data}` : rowArr[4];
+      if (wasEdit) {
+        const idx = S.menu.findIndex(m => m.brand === targetBrand && m.row === targetRow);
+        if (idx >= 0) S.menu[idx] = { ...S.menu[idx], name: rowArr[0], type: rowArr[1], inn: rowArr[2], dl: rowArr[3], img: imgUrl, food: rowArr[5], pack: rowArr[6], steps: rowArr[7], sp: rowArr[8] };
+      } else {
+        S.menu.push({ brand: targetBrand, row: S.menu.filter(m => m.brand === targetBrand).length + 2, name: rowArr[0], type: rowArr[1], inn: rowArr[2], dl: rowArr[3], img: imgUrl, food: rowArr[5], pack: rowArr[6], steps: rowArr[7], sp: rowArr[8] });
+      }
+      saveCachedLiveState(S);
+      toast(wasEdit ? '✅ Menu item updated!' : '✅ New menu item saved!');
       resetBuilder(brand);
-      await refreshAndRender(vMenu);
-    } catch (e) { toast('Error: ' + e.message); }
+      vMenu();
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    } catch (e) {
+      toast('Error: ' + e.message);
+      if (saveBtn) { saveBtn.disabled = false; saveBtn.textContent = wasEdit ? '💾 Update Menu Item' : '✅ Save New Menu Item'; }
+    }
   };
 
   if (!file) return sendPayload(null);
@@ -1624,17 +1836,155 @@ async function saveBuilderMenuItem() {
 }
 
 function renderIngCostRow(name, v) {
-  return `<div class="set-row" style="padding:8px 0">
-    <div><div style="font-weight:600;font-size:13.5px">${esc(name)}</div><div style="font-size:11.5px;color:var(--ink-muted)">Unit cost: <b>฿${f2(v.cost)}</b> / ${esc(v.unit || 'unit')}</div></div>
-    <div class="input-unit"><span>฿</span><input type="number" step="any" value="${v.price}" style="width:85px" onchange="updateIngPrice('${esc(name)}', '${v.brand}', this.value)"></div>
+  const stk = S.stock && S.stock[name];
+  const qty = stk ? (+stk.qty || 0) : 0;
+  const packSize = (stk && stk.packSize) || v.batch || 1000;
+  const packs = qty / packSize;
+  const isLow = stk && qty < packSize && classifyIngCategory(name, v) === 'ing';
+  const pieceInfo = PIECE_TO_GRAMS[name];
+  const pieceHint = pieceInfo ? ` · <span title="Piece-to-gram guide">${Object.entries(pieceInfo).map(([p, g]) => `${p}pc=${g}g`).join(', ')}</span>` : '';
+
+  return `<div class="set-row" style="padding:10px 0;gap:10px;align-items:center">
+    <div style="flex:1;min-width:0">
+      <div style="font-weight:600;font-size:13.5px">${esc(name)} ${isLow ? '<span class="badge badge-red" style="font-size:10.5px;margin-left:4px">Low Stock</span>' : ''}</div>
+      <div style="font-size:11.5px;color:var(--ink-muted)">Avg cost: <b>฿${f2(v.cost)}</b> / ${esc(v.unit || 'unit')} · Stock: <b>${stk ? `${r2(qty)} ${esc(v.unit || 'g')} (${f2(packs)} pk)` : 'Not set'}</b>${pieceHint}</div>
+    </div>
+    <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+      <button class="btn btn-outline btn-sm" style="padding:4px 8px;font-size:11.5px" onclick="openRestockModal('${esc(name)}', '${v.brand}')">+ Restock / Promo</button>
+      <button class="btn btn-outline btn-sm" style="padding:4px 8px;font-size:11.5px" onclick="promptAdjustStock('${esc(name)}', '${v.brand}')">Set Stock</button>
+      <div class="input-unit"><span>฿</span><input type="number" step="any" value="${v.price}" style="width:76px" onchange="updateIngPrice('${esc(name)}', '${v.brand}', this.value)"></div>
+    </div>
   </div>`;
 }
 
+function renderRecentPurchasesSection(targetBrand) {
+  const list = (S.purchases || []).filter(p => p[8] === targetBrand).slice(-10).reverse();
+  if (!list.length) return '';
+  return `<div style="margin-top:16px;padding-top:14px;border-top:1px dashed var(--border-strong)">
+    <div style="font-size:13px;font-weight:700;margin-bottom:8px">🧾 Recent Promo &amp; Restock Purchases</div>
+    <div style="display:grid;gap:6px;font-size:12px">
+      ${list.map(p => `<div style="display:flex;justify-content:space-between;gap:8px;padding:6px 10px;background:var(--bg);border-radius:8px">
+        <span><b>${esc(p[1])}</b> · +${p[2]} pk (${p[3]} ${esc(p[4])}) ${p[7] ? `<span class="badge badge-neutral">${esc(p[7])}</span>` : ''}</span>
+        <span>Paid <b>฿${f2(p[5])}</b> → Avg <b>฿${f2(p[6])}/${esc(p[4])}</b> <small style="color:var(--ink-muted)">(${esc(String(p[0]).slice(0, 10))})</small></span>
+      </div>`).join('')}
+    </div>
+  </div>`;
+}
+
+function openRestockModal(name, b) {
+  const v = S.ing[name] || { batch: 1000, unit: 'g', cost: 0 };
+  const stk = S.stock && S.stock[name];
+  const oldQty = stk ? Math.max(0, +stk.qty || 0) : 0;
+  const packSize = (stk && stk.packSize) || v.batch || 1000;
+  const oldCost = (stk && stk.avgCost) || v.cost || 0;
+
+  $('modalRoot').innerHTML = `<div class="modal-backdrop" onclick="if(event.target===this)$('modalRoot').innerHTML=''">
+    <div class="modal-card">
+      <h3 style="margin-top:0">📦 Log Restock / Promo: ${esc(name)}</h3>
+      <p style="font-size:12.5px;color:var(--ink-muted)">Current stock: <b>${r2(oldQty)} ${esc(v.unit)}</b> · Current avg cost: <b>฿${f2(oldCost)}/${esc(v.unit)}</b> (1 pack = ${packSize} ${esc(v.unit)})</p>
+      <div style="display:grid;gap:10px;margin:12px 0">
+        <div>
+          <label style="font-size:12.5px;font-weight:600;display:block;margin-bottom:4px">Packs Bought (1 pack = ${packSize} ${esc(v.unit)})</label>
+          <input id="restockPacks" type="number" step="any" min="0.1" value="1" style="width:100%" oninput="previewRestockWac('${esc(name)}', ${oldQty}, ${oldCost}, ${packSize})">
+        </div>
+        <div>
+          <label style="font-size:12.5px;font-weight:600;display:block;margin-bottom:4px">Total Paid (฿) — enter promo price paid</label>
+          <input id="restockPaid" type="number" step="any" min="0" value="${v.price || 0}" style="width:100%" oninput="previewRestockWac('${esc(name)}', ${oldQty}, ${oldCost}, ${packSize})">
+        </div>
+        <div>
+          <label style="font-size:12.5px;font-weight:600;display:block;margin-bottom:4px">Promo / Note (optional)</label>
+          <input id="restockNote" type="text" placeholder="e.g., Makro Promo, Buy 2 Get 1…" style="width:100%">
+        </div>
+        <label style="display:flex;align-items:center;gap:8px;font-size:12.5px;cursor:pointer">
+          <input id="restockSyncInvest" type="checkbox" checked>
+          <span>Also record total paid in <b>Capital Investments</b> (for Payback tracker)</span>
+        </label>
+        <div id="restockPreview" style="background:var(--bg);padding:10px 12px;border-radius:10px;font-size:12.5px"></div>
+      </div>
+      <div style="display:flex;justify-content:flex-end;gap:8px">
+        <button class="btn btn-outline" onclick="$('modalRoot').innerHTML=''">Cancel</button>
+        <button id="restockSaveBtn" class="btn btn-primary" onclick="submitRestock('${esc(name)}', '${b}')">💾 Save Restock &amp; Update WAC</button>
+      </div>
+    </div>
+  </div>`;
+  previewRestockWac(name, oldQty, oldCost, packSize);
+}
+
+function previewRestockWac(name, oldQty, oldCost, packSize) {
+  const packs = +($('restockPacks') && $('restockPacks').value) || 0;
+  const paid = +($('restockPaid') && $('restockPaid').value) || 0;
+  const added = packs * packSize;
+  const denom = oldQty + added;
+  const newAvg = denom > 0 ? ((oldQty * oldCost) + paid) / denom : 0;
+  const el = $('restockPreview');
+  if (el) {
+    el.innerHTML = `New Stock: <b>${r2(oldQty + added)}</b> · New Weighted Avg Cost: <b>฿${f2(newAvg)}</b> / unit (<b>฿${f2(newAvg * packSize)}</b> / pack)`;
+  }
+}
+
+async function submitRestock(name, b) {
+  const packs = +$('restockPacks').value;
+  const paid = +$('restockPaid').value;
+  const note = $('restockNote').value.trim();
+  const syncInvest = !!($('restockSyncInvest') && $('restockSyncInvest').checked);
+  if (!packs || packs <= 0 || isNaN(paid)) return toast('Enter valid packs and total paid');
+  const btn = $('restockSaveBtn');
+  if (btn) { btn.disabled = true; btn.textContent = '⏳ Saving…'; }
+  try {
+    const res = await call('logPurchase', b, name, packs, paid, note);
+    if (!S.stock) S.stock = {};
+    const v = S.ing[name] || { batch: 1000, unit: 'g' };
+    const nowStr = new Date().toLocaleString('sv', { timeZone: 'Asia/Bangkok' });
+    S.stock[name] = { brand: b, qty: res.qty, unit: v.unit || 'g', packSize: v.batch || 1000, avgCost: res.avgCost, updated: nowStr };
+    if (S.ing[name]) { S.ing[name].cost = res.avgCost; S.ing[name].price = res.price; }
+    S.purchases = S.purchases || [];
+    S.purchases.push([nowStr, name, packs, packs * (v.batch || 1000), v.unit || 'g', paid, res.avgCost, note, b]);
+
+    if (syncInvest && paid > 0) {
+      const dateOnly = nowStr.slice(0, 10);
+      const invLabel = `Restock: ${name} (${packs} pk${note ? ' · ' + note : ''})`;
+      await call('addInvest', b, dateOnly, invLabel, paid);
+      S.inv.push([dateOnly, invLabel, paid, b, S.inv.length + 2]);
+    }
+
+    saveCachedLiveState(S);
+    $('modalRoot').innerHTML = '';
+    toast(`✅ Restocked ${name}! Avg cost: ฿${f2(res.avgCost)}/${v.unit || 'g'}${syncInvest ? ' · Added to Investments' : ''}`);
+    vMenu();
+  } catch (e) {
+    toast('Restock failed: ' + e.message);
+    if (btn) { btn.disabled = false; btn.textContent = '💾 Save Restock & Update WAC'; }
+  }
+}
+
+async function promptAdjustStock(name, b) {
+  const stk = S.stock && S.stock[name];
+  const cur = stk ? +stk.qty : 0;
+  const unit = (S.ing[name] && S.ing[name].unit) || 'g';
+  const val = prompt(`Set current stock for ${name} (${unit}):`, cur);
+  if (val === null || val === '' || isNaN(+val)) return;
+  try {
+    await call('adjustStock', b, name, +val);
+    if (!S.stock) S.stock = {};
+    const v = S.ing[name] || { batch: 1000, unit: 'g', cost: 0 };
+    S.stock[name] = { brand: b, qty: +val, unit: v.unit || 'g', packSize: v.batch || 1000, avgCost: v.cost || 0, updated: new Date().toLocaleString('sv', { timeZone: 'Asia/Bangkok' }) };
+    saveCachedLiveState(S);
+    toast(`Stock for ${name} set to ${val} ${unit}`);
+    vMenu();
+  } catch (e) { toast(e.message); }
+}
+
 async function updateIngPrice(name, b, val) {
+  if (document.activeElement && document.activeElement.blur) document.activeElement.blur();
+  if (S.ing[name]) {
+    S.ing[name].price = +val;
+    S.ing[name].cost = (+val) / (S.ing[name].batch || 1);
+    saveCachedLiveState(S);
+    vMenu();
+  }
+  toast(`✅ Updated price for ${name}`);
   try {
     await call('saveIng', b, name, +val);
-    toast(`Updated price for ${name}`);
-    await refreshAndRender(vMenu);
   } catch (e) { toast(e.message); }
 }
 
@@ -1642,21 +1992,25 @@ async function createNewIngredient() {
   const name = $('newIngName').value.trim(), cat = $('newIngCat').value, price = +$('newIngPrice').value,
         batch = +$('newIngBatch').value || 1, unit = $('newIngUnit').value.trim() || 'unit';
   if (!name || !price) return toast('Enter material name and pack price');
+  if (document.activeElement && document.activeElement.blur) document.activeElement.blur();
   try {
     await call('addIng', brand, name, price, batch, unit, cat);
-    toast(`Added ${name}`);
-    await refreshAndRender(vMenu);
+    S.ing[name] = { brand, cat, row: Object.keys(S.ing).length + 2, price, batch, unit, cost: price / batch };
+    saveCachedLiveState(S);
+    toast(`✅ Added ${name}`);
+    vMenu();
   } catch (e) { toast(e.message); }
 }
 
 async function saveMenuPrice(b, row, col, val) {
+  if (document.activeElement && document.activeElement.blur) document.activeElement.blur();
+  const m = S.menu.find(x => x.brand === b && x.row === row);
+  if (m) m[col === 3 ? 'inn' : col === 4 ? 'dl' : 'sp'] = +val;
+  saveCachedLiveState(S);
+  vMenu();
+  toast('✅ Price updated');
   try {
     await call('savePrice', b, row, col, +val);
-    const m = S.menu.find(x => x.brand === b && x.row === row);
-    if (m) m[col === 3 ? 'inn' : col === 4 ? 'dl' : 'sp'] = +val;
-    saveCachedLiveState(S);
-    toast('Price updated');
-    vMenu();
   } catch (e) { toast(e.message); }
 }
 
@@ -1800,24 +2154,30 @@ function vSet() {
 async function updateSetting(key, rawInput, isPct) {
   const num = +rawInput;
   if (Number.isNaN(num)) return;
+  if (document.activeElement && document.activeElement.blur) document.activeElement.blur();
   const storedVal = isPct ? r2(num / 100) : num;
+  S.set[key] = storedVal;
+  saveCachedLiveState(S);
+  toast('✅ Setting saved');
   try {
     await call('saveSet', key, storedVal);
-    S.set[key] = storedVal;
-    saveCachedLiveState(S);
-    toast('Setting saved');
   } catch (e) { toast(e.message); }
 }
 
 async function addInvestmentEntry() {
   const amt = +$('invAmtInp').value;
+  const b = $('invBrandSel').value;
+  const dateStr = $('invDateInp').value;
   const selVal = $('invItemSel').value;
   const item = selVal === '__other__' ? $('invCustomItemInp').value.trim() : selVal;
   if (!amt || !item) return toast('Select or enter an item description and amount');
+  if (document.activeElement && document.activeElement.blur) document.activeElement.blur();
   try {
-    await call('addInvest', $('invBrandSel').value, $('invDateInp').value, item, amt);
-    toast(`Recorded ฿${f2(amt)} for "${item}"`);
-    await refreshAndRender(vSet);
+    await call('addInvest', b, dateStr, item, amt);
+    S.inv.push([dateStr, item, amt, b, S.inv.length + 2]);
+    saveCachedLiveState(S);
+    toast(`✅ Recorded ฿${f2(amt)} for "${item}"`);
+    vSet();
   } catch (e) { toast(e.message); }
 }
 
@@ -1825,8 +2185,10 @@ async function deleteInvestmentEntry(b, row) {
   if (!confirm('Delete this investment entry?')) return;
   try {
     await call('delInvest', b, row);
-    toast('Investment entry removed');
-    await refreshAndRender(vSet);
+    S.inv = S.inv.filter(x => !(x[3] === b && x[4] === row));
+    saveCachedLiveState(S);
+    toast('✅ Investment entry removed');
+    vSet();
   } catch (e) { toast(e.message); }
 }
 
