@@ -193,9 +193,55 @@ const LocalAPI = {
       db.ing[name].cost = newAvgCost;
       db.ing[name].price = Math.round(newAvgCost * (db.ing[name].batch || 1) * 100) / 100;
     }
-    db.purchases.push([nowStr, name, +packs, qtyAdded, ingEntry.unit || 'g', +totalPaid, newAvgCost, note || '', brand]);
+    db.purchases.push([nowStr, name, +packs, qtyAdded, ingEntry.unit || 'g', +totalPaid, newAvgCost, note || '', brand, db.purchases.length + 2]);
     saveLocalDB(db);
-    return { qty: newQty, avgCost: newAvgCost, price: db.ing[name] ? db.ing[name].price : 0 };
+    return { qty: newQty, avgCost: newAvgCost, price: db.ing[name] ? db.ing[name].price : 0, row: db.purchases.length + 1 };
+  },
+  setStockAdjustment: (brand, name, adjQty) => {
+    const db = loadLocalDB();
+    db.stock = db.stock || {};
+    const ingEntry = db.ing[name] || { brand, batch: 1000, unit: 'g', cost: 0 };
+    const nowStr = new Date().toLocaleString('sv', { timeZone: 'Asia/Bangkok' });
+    const prev = db.stock[name] || {};
+    db.stock[name] = {
+      brand,
+      qty: prev.qty || 0,
+      unit: ingEntry.unit || 'g',
+      packSize: prev.packSize || ingEntry.batch || 1000,
+      avgCost: prev.avgCost || ingEntry.cost || 0,
+      updated: nowStr,
+      adj: Math.round((+adjQty || 0) * 100) / 100
+    };
+    saveLocalDB(db);
+    return true;
+  },
+  bulkLogPurchases: entries => {
+    const db = loadLocalDB();
+    db.purchases = db.purchases || [];
+    const nowFallback = new Date().toLocaleString('sv', { timeZone: 'Asia/Bangkok' });
+    const created = [];
+    (entries || []).forEach(e => {
+      const d = e.date ? String(e.date) : nowFallback;
+      const packs = +e.packs || 0;
+      const qtyAdded = Math.round((+e.qtyAdded || 0) * 100) / 100;
+      const totalPaid = +e.totalPaid || 0;
+      const unitCost = qtyAdded > 0 ? totalPaid / qtyAdded : 0;
+      const rowNum = db.purchases.length + 2;
+      const rec = [d, e.name, packs, qtyAdded, e.unit || 'g', totalPaid, unitCost, e.note || 'From Investment', e.brand, rowNum];
+      db.purchases.push(rec);
+      created.push(rec);
+    });
+    saveLocalDB(db);
+    return created;
+  },
+  deletePurchase: (brand, rowIdx) => {
+    const db = loadLocalDB();
+    db.purchases = (db.purchases || []).filter((p, idx) => {
+      const r = p[9] || (idx + 2);
+      return !(p[8] === brand && r === +rowIdx);
+    });
+    saveLocalDB(db);
+    return true;
   },
   adjustStock: (brand, name, newQty) => {
     const db = loadLocalDB();

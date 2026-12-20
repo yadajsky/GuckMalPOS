@@ -6,7 +6,7 @@ const CH = ['chicken', 'cheesecake'];
 const MH = ['Menu', 'Type', 'InStore', 'Delivery', 'Image', 'Food', 'Pack', 'Steps', 'Shopee'];
 const IH = ['Date', 'Item', 'Amount'];
 const SH = ['Date', 'Order', 'Brand', 'Item', 'Sauces', 'Qty', 'Channel', 'UnitPrice', 'Free', 'Gross', 'Discount', 'Extra', 'GP', 'NetRevenue', 'Cost', 'Profit'];
-const STKH = ['Ingredient', 'StockQty', 'Unit', 'PackSize', 'AvgUnitCost', 'LastUpdated'];
+const STKH = ['Ingredient', 'StockQty', 'Unit', 'PackSize', 'AvgUnitCost', 'LastUpdated', 'Adjustment'];
 const PURH = ['Date', 'Ingredient', 'Packs', 'QtyAdded', 'Unit', 'TotalPaid', 'UnitCostAfter', 'Note'];
 const CH_CANCEL = ['CancelledAt', 'Reason'].concat(SH);
 const DEF = {
@@ -95,7 +95,8 @@ function include(filename) {
 // Whitelist of functions the frontend is allowed to call via doPost.
 const ALLOWED_FN = [
   'getState', 'saveOrder', 'deleteOrder', 'cancelOrder', 'replaceOrder',
-  'restoreOrder', 'saveIng', 'addIng', 'logPurchase', 'adjustStock', 'bulkAdjustStock',
+  'restoreOrder', 'saveIng', 'addIng', 'logPurchase', 'bulkLogPurchases', 'deletePurchase',
+  'adjustStock', 'setStockAdjustment', 'bulkAdjustStock',
   'saveSet', 'addMenu', 'updateMenu', 'addInvest', 'delInvest', 'savePrice'
 ];
 
@@ -353,7 +354,8 @@ function getState() {
             unit: r[2] || 'g',
             packSize: +r[3] || 1000,
             avgCost: +r[4] || (o.ing[r[0]] ? o.ing[r[0]].cost : 0),
-            updated: dt_(r[5], b) || ''
+            updated: dt_(r[5], b) || '',
+            adj: +r[6] || 0
           };
         }
       });
@@ -361,9 +363,9 @@ function getState() {
 
     const purSheet = s.getSheetByName('POS_Purchases');
     if (purSheet) {
-      purSheet.getDataRange().getValues().slice(1).forEach(r => {
+      purSheet.getDataRange().getValues().slice(1).forEach((r, i) => {
         if (r[1]) {
-          o.purchases.push([dt_(r[0], b), r[1], +r[2] || 0, +r[3] || 0, r[4] || 'g', +r[5] || 0, +r[6] || 0, r[7] || '', b]);
+          o.purchases.push([dt_(r[0], b), r[1], +r[2] || 0, +r[3] || 0, r[4] || 'g', +r[5] || 0, +r[6] || 0, r[7] || '', b, i + 2]);
         }
       });
     }
@@ -652,6 +654,87 @@ function logPurchase(brand, name, packs, totalPaid, note) {
   purSheet.appendRow([nowStr, name, +packs, qtyAdded, unit, +totalPaid, newAvgCost, note || '']);
   clearCache_();
   return { qty: Math.round(newTotalQty * 100) / 100, avgCost: newAvgCost, price: Math.round(newAvgCost * batch * 100) / 100 };
+}
+
+function setStockAdjustment(brand, name, adjQty) {
+  requireBrand_(brand);
+  requireString_(name, 'Ingredient name');
+  requireNumber_(+adjQty, 'Adjustment quantity');
+  const s = ss_(brand);
+  const costSheet = s.getSheetByName('Cost');
+  let batch = 1000, unit = 'g', cost = 0;
+  if (costSheet) {
+    const cVals = costSheet.getDataRange().getValues();
+    for (let i = 1; i < cVals.length; i++) {
+      if (cVals[i][0] === name) {
+        batch = +cVals[i][2] || 1000;
+        unit = cVals[i][3] || 'g';
+        cost = +cVals[i][4] || (+cVals[i][1] / batch);
+        break;
+      }
+    }
+  }
+  const stkSheet = tab_(brand, 'POS_Stock', STKH);
+  if (stkSheet.getRange(1, 7).getValue() !== 'Adjustment') {
+    stkSheet.getRange(1, 7).setValue('Adjustment');
+  }
+  const sVals = stkSheet.getDataRange().getValues();
+  const nowStr = Utilities.formatDate(new Date(), 'Asia/Bangkok', 'yyyy-MM-dd HH:mm:ss');
+  const rounded = Math.round((+adjQty) * 100) / 100;
+  for (let i = 1; i < sVals.length; i++) {
+    if (sVals[i][0] === name) {
+      stkSheet.getRange(i + 1, 6).setValue(nowStr);
+      stkSheet.getRange(i + 1, 7).setValue(rounded);
+      clearCache_();
+      return true;
+    }
+  }
+  stkSheet.appendRow([name, 0, unit, batch, cost, nowStr, rounded]);
+  clearCache_();
+  return true;
+}
+
+function bulkLogPurchases(entries) {
+  requireArray_(entries, 'entries');
+  const byBrand = {};
+  entries.forEach(e => {
+    requireBrand_(e.brand);
+    if (!byBrand[e.brand]) byBrand[e.brand] = [];
+    byBrand[e.brand].push(e);
+  });
+  const nowFallback = Utilities.formatDate(new Date(), 'Asia/Bangkok', 'yyyy-MM-dd HH:mm:ss');
+  const created = [];
+
+  Object.entries(byBrand).forEach(([b, list]) => {
+    const purSheet = tab_(b, 'POS_Purchases', PURH);
+    const startRow = purSheet.getLastRow() + 1;
+    const rows = list.map((e, idx) => {
+      const d = e.date ? String(e.date) : nowFallback;
+      const packs = +e.packs || 0;
+      const qtyAdded = Math.round((+e.qtyAdded || 0) * 100) / 100;
+      const totalPaid = +e.totalPaid || 0;
+      const unitCost = qtyAdded > 0 ? totalPaid / qtyAdded : 0;
+      const rec = [d, e.name, packs, qtyAdded, e.unit || 'g', totalPaid, unitCost, e.note || 'From Investment'];
+      created.push(rec.concat([b, startRow + idx]));
+      return rec;
+    });
+    if (rows.length) {
+      purSheet.getRange(startRow, 1, rows.length, 1).setNumberFormat('@');
+      purSheet.getRange(startRow, 1, rows.length, PURH.length).setValues(rows);
+    }
+  });
+  clearCache_();
+  return created;
+}
+
+function deletePurchase(brand, rowIdx) {
+  requireBrand_(brand);
+  requirePositiveInt_(+rowIdx, 'Purchase row');
+  const purSheet = ss_(brand).getSheetByName('POS_Purchases');
+  if (!purSheet || +rowIdx < 2 || +rowIdx > purSheet.getLastRow()) return false;
+  purSheet.deleteRow(+rowIdx);
+  clearCache_();
+  return true;
 }
 
 function adjustStock(brand, name, newQty) {

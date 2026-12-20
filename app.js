@@ -36,6 +36,12 @@ let builderState = null;
 let ingSearch = '';
 let invViewMode = 'grouped'; // 'grouped' | 'flat'
 
+// Stock tab filters
+let stockBrand = 'chicken';
+let stockCatFilter = 'all';
+let stockStatusFilter = 'all';
+let stockSearch = '';
+
 let sauceModalState = {
   menuIdx: null,
   qty: 1,
@@ -235,9 +241,12 @@ function applyTheme() {
 
 function renderNav() {
   const activeOrdersCount = S ? new Set(S.sales.map(x => x[1])).size : 0;
+  const stockAlerts = S ? computeStockLedger('all').filter(it => it.status === 'out' || it.status === 'low').length : 0;
+  const stockBadge = stockAlerts > 0 ? ` <span style="background:var(--red);color:#fff;font-size:10.5px;font-weight:700;padding:1px 6px;border-radius:99px;margin-left:3px">${stockAlerts}</span>` : '';
   const tabs = [
     ['order', '🧾 Order'],
     ['orders', `📋 Orders (${activeOrdersCount})`],
+    ['stock', `📦 Stock${stockBadge}`],
     ['dash', '📊 Dashboard'],
     ['rep', '📈 Reports'],
     ['menu', '🍱 Menu & Costs'],
@@ -272,7 +281,7 @@ function draw() {
   if (!S) return;
   applyTheme();
   renderNav();
-  ({ order: vOrder, orders: vOrders, dash: vDash, rep: vRep, menu: vMenu, set: vSet })[tab]();
+  ({ order: vOrder, orders: vOrders, stock: vStock, dash: vDash, rep: vRep, menu: vMenu, set: vSet })[tab]();
 }
 
 // ==================== GLOBAL MODALS (PREP GUIDE) ====================
@@ -1708,13 +1717,12 @@ function vMenu() {
 
     <div class="panel">
       <div class="panel-header">
-        <div><h3 style="margin:0">${meta.icon} ${meta.name} — Ingredients, Stock &amp; Promo Costs (WAC)</h3><small style="color:var(--ink-muted)">Log promo restocks for Weighted Average Cost (WAC) • Stock auto-deducts per order (1 pack = 1,000g)</small></div>
-        <input type="search" placeholder="Search ${meta.short} materials…" value="${esc(ingSearch)}" oninput="ingSearch=this.value;vMenu()" style="width:260px">
+        <div><h3 style="margin:0">${meta.icon} ${meta.name} — Base Ingredient &amp; Packaging Costs</h3><small style="color:var(--ink-muted)">Edit reference pack prices directly — menu COGS and margins update live</small></div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+          <button class="btn btn-outline btn-sm" onclick="stockBrand=brand;switchTab('stock')">📦 Open Stock Management →</button>
+          <input type="search" placeholder="Search ${meta.short} materials…" value="${esc(ingSearch)}" oninput="ingSearch=this.value;vMenu()" style="width:220px">
+        </div>
       </div>
-      ${brand === 'chicken' ? `<div style="background:var(--bg);border:1px solid var(--border);border-radius:10px;padding:10px 12px;margin-bottom:14px;font-size:12px;color:var(--ink-muted)">
-        <b>📏 Piece → Gram Reference (1 pack = 1,000g):</b>
-        สะโพก: 1pc=92g, 2pc=186.9g · Pop: 1pc=12g, 7pc=83.9g, 8pc=96.9g · Nugget: 1pc=21.7g, 5pc=103.3g, 6pc=124.2g, 8pc=167.1g · ชังกี้: 1pc=15g, 5pc=77.2g, 7pc=107.3g, 8pc=123g · สติ๊ก: 1pc=15g, 5pc=75.8g, 6pc=89.2g, 7pc=103g, 8pc=117g
-      </div>` : ''}
       <div class="two-col">
         <div><h4 style="margin:0 0 8px;font-size:13.5px;color:var(--ink-muted)">🥩 Raw Ingredients (${sectionRaw.length})</h4>${sectionRaw.length ? sectionRaw.map(([n, v]) => renderIngCostRow(n, v)).join('') : '<div style="color:var(--ink-muted);font-size:13px">No matching items.</div>'}</div>
         <div><h4 style="margin:0 0 8px;font-size:13.5px;color:var(--ink-muted)">📦 Packaging & Utilities (${sectionPack.length})</h4>${sectionPack.length ? sectionPack.map(([n, v]) => renderIngCostRow(n, v)).join('') : '<div style="color:var(--ink-muted);font-size:13px">No matching items.</div>'}</div>
@@ -1730,7 +1738,6 @@ function vMenu() {
           <button class="btn btn-outline btn-sm" onclick="createNewIngredient()">+ Add Material</button>
         </div>
       </div>
-      ${renderRecentPurchasesSection(brand)}
     </div>`;
 }
 
@@ -1835,25 +1842,498 @@ async function saveBuilderMenuItem() {
   im.src = URL.createObjectURL(file);
 }
 
-function renderIngCostRow(name, v) {
-  const stk = S.stock && S.stock[name];
-  const qty = stk ? (+stk.qty || 0) : 0;
-  const packSize = (stk && stk.packSize) || v.batch || 1000;
-  const packs = qty / packSize;
-  const isLow = stk && qty < packSize && classifyIngCategory(name, v) === 'ing';
-  const pieceInfo = PIECE_TO_GRAMS[name];
-  const pieceHint = pieceInfo ? ` · <span title="Piece-to-gram guide">${Object.entries(pieceInfo).map(([p, g]) => `${p}pc=${g}g`).join(', ')}</span>` : '';
+// ==================== 5B. STOCK MANAGEMENT DASHBOARD ====================
+function computeStockLedger(targetBrand = 'all') {
+  const usedMap = calcOrderRowsUsage(S ? S.sales : []);
+  const boughtMap = {};
+  const spentMap = {};
+  (S && S.purchases ? S.purchases : []).forEach(p => {
+    const pName = p[1], pQty = +p[3] || 0, pPaid = +p[5] || 0, pBrand = p[8];
+    const key = `${pBrand}::${pName}`;
+    boughtMap[key] = (boughtMap[key] || 0) + pQty;
+    spentMap[key] = (spentMap[key] || 0) + pPaid;
+  });
 
-  return `<div class="set-row" style="padding:10px 0;gap:10px;align-items:center">
-    <div style="flex:1;min-width:0">
-      <div style="font-weight:600;font-size:13.5px">${esc(name)} ${isLow ? '<span class="badge badge-red" style="font-size:10.5px;margin-left:4px">Low Stock</span>' : ''}</div>
-      <div style="font-size:11.5px;color:var(--ink-muted)">Avg cost: <b>฿${f2(v.cost)}</b> / ${esc(v.unit || 'unit')} · Stock: <b>${stk ? `${r2(qty)} ${esc(v.unit || 'g')} (${f2(packs)} pk)` : 'Not set'}</b>${pieceHint}</div>
+  const rows = [];
+  Object.entries((S && S.ing) || {}).forEach(([name, v]) => {
+    if (targetBrand !== 'all' && v.brand !== targetBrand) return;
+    const cat = classifyIngCategory(name, v);
+    const key = `${v.brand}::${name}`;
+    const totalBought = Math.round((boughtMap[key] || 0) * 100) / 100;
+    const totalSpent = Math.round((spentMap[key] || 0) * 100) / 100;
+    const used = Math.round((usedMap[name] || 0) * 100) / 100;
+    const stk = S.stock && S.stock[name];
+    const adj = stk && stk.adj != null ? (+stk.adj || 0) : 0;
+    const packSize = (stk && stk.packSize) || v.batch || 1000;
+    const remaining = Math.round((totalBought + adj - used) * 100) / 100;
+    const avgCost = totalBought > 0 ? (totalSpent / totalBought) : (+v.cost || 0);
+    const reorderLevel = cat === 'ing' ? packSize : Math.max(10, Math.round(packSize * 0.25));
+
+    let status = 'unset';
+    if (totalBought > 0 || used > 0 || adj !== 0) {
+      if (remaining <= 0) status = 'out';
+      else if (remaining <= reorderLevel) status = 'low';
+      else status = 'ok';
+    }
+
+    rows.push({
+      name,
+      brand: v.brand,
+      cat,
+      unit: v.unit || 'g',
+      packSize,
+      totalBought,
+      totalSpent,
+      used,
+      adj,
+      remaining,
+      packsRemaining: packSize > 0 ? (remaining / packSize) : 0,
+      avgCost,
+      stockValue: Math.max(0, remaining) * avgCost,
+      reorderLevel,
+      status
+    });
+  });
+
+  const order = { out: 0, low: 1, ok: 2, unset: 3 };
+  return rows.sort((a, b) => (order[a.status] - order[b.status]) || a.name.localeCompare(b.name));
+}
+
+function vStock() {
+  const allRows = computeStockLedger(stockBrand);
+  const alerts = allRows.filter(r => r.status === 'out' || r.status === 'low');
+  const outCount = allRows.filter(r => r.status === 'out').length;
+  const lowCount = allRows.filter(r => r.status === 'low').length;
+  const totalSpent = allRows.reduce((a, r) => a + r.totalSpent, 0);
+  const totalValue = allRows.reduce((a, r) => a + r.stockValue, 0);
+
+  let shown = allRows;
+  if (stockCatFilter !== 'all') shown = shown.filter(r => r.cat === stockCatFilter);
+  if (stockStatusFilter === 'alert') shown = shown.filter(r => r.status === 'out' || r.status === 'low');
+  else if (stockStatusFilter !== 'all') shown = shown.filter(r => r.status === stockStatusFilter);
+  if (stockSearch.trim()) {
+    const q = stockSearch.toLowerCase();
+    shown = shown.filter(r => r.name.toLowerCase().includes(q));
+  }
+
+  const purchases = (S.purchases || [])
+    .map((p, idx) => ({ row: p[9] || (idx + 2), p }))
+    .filter(x => stockBrand === 'all' || x.p[8] === stockBrand)
+    .reverse();
+
+  const statusBadge = s => {
+    if (s === 'out') return '<span class="badge badge-red">🔴 Restock Now</span>';
+    if (s === 'low') return '<span class="badge badge-amber">🟡 Low Stock</span>';
+    if (s === 'ok') return '<span class="badge badge-green">🟢 Healthy</span>';
+    return '<span class="badge badge-neutral">⚪ Not Bought</span>';
+  };
+
+  $('app').innerHTML = `
+    <div class="row" style="margin-bottom:14px;flex-wrap:wrap;gap:10px">
+      <div>
+        <h2 style="margin:0">📦 Stock Management System</h2>
+        <small style="color:var(--ink-muted)">Auto-calculated: <b>Remaining = Total Bought + Adjustment − Used in Active Orders</b></small>
+      </div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+        <div class="brand-switch">
+          <button class="brand-pill ${stockBrand === 'all' ? 'on' : ''}" onclick="stockBrand='all';vStock()">All</button>
+          <button class="brand-pill ${stockBrand === 'chicken' ? 'on' : ''}" onclick="stockBrand='chicken';vStock()">🍗 Chicken</button>
+          <button class="brand-pill ${stockBrand === 'cheesecake' ? 'on' : ''}" onclick="stockBrand='cheesecake';vStock()">🧀 Cheesecake</button>
+        </div>
+        <button class="btn btn-outline btn-sm" onclick="openImportFromInvestModal()">🏦 Calculate Initial Bought from Investments</button>
+        <button class="btn btn-primary btn-sm" onclick="openBuyStockPicker()">+ Log Stock Purchase</button>
+      </div>
     </div>
-    <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
-      <button class="btn btn-outline btn-sm" style="padding:4px 8px;font-size:11.5px" onclick="openRestockModal('${esc(name)}', '${v.brand}')">+ Restock / Promo</button>
-      <button class="btn btn-outline btn-sm" style="padding:4px 8px;font-size:11.5px" onclick="promptAdjustStock('${esc(name)}', '${v.brand}')">Set Stock</button>
-      <div class="input-unit"><span>฿</span><input type="number" step="any" value="${v.price}" style="width:76px" onchange="updateIngPrice('${esc(name)}', '${v.brand}', this.value)"></div>
+
+    ${alerts.length ? `
+      <div class="panel" style="border:1.5px solid ${outCount ? 'var(--red)' : 'var(--accent)'};background:${outCount ? 'var(--red-soft)' : 'var(--accent-soft)'}">
+        <div style="font-weight:700;font-size:14px;color:${outCount ? 'var(--red)' : '#92400e'};margin-bottom:8px">
+          🔔 Restock Alert: ${alerts.length} item(s) need attention ${outCount ? `(${outCount} out/negative` : ''}${outCount && lowCount ? ', ' : ''}${lowCount ? `${outCount ? '' : '('}${lowCount} low)` : (outCount ? ')' : '')}
+        </div>
+        <div style="display:flex;flex-wrap:wrap;gap:8px">
+          ${alerts.slice(0, 8).map(r => `
+            <div style="background:#fff;border:1px solid var(--border);border-radius:10px;padding:6px 10px;display:flex;align-items:center;gap:8px;font-size:12.5px">
+              <span><b>${esc(r.name)}</b>: <span class="${r.remaining <= 0 ? 'neg' : ''}">${r2(r.remaining)} ${esc(r.unit)}</span></span>
+              <button class="btn btn-outline btn-sm" style="padding:2px 8px;font-size:11px" onclick="openRestockModal('${esc(r.name)}', '${r.brand}')">+ Restock</button>
+            </div>
+          `).join('')}
+        </div>
+      </div>` : `
+      <div class="panel" style="border-color:var(--green);background:var(--green-soft);padding:12px 16px;font-size:13.5px;color:var(--green)">
+        ✅ All stocked items are healthy! Click <b>+ Log Stock Purchase</b> whenever you buy new packs.
+      </div>`}
+
+    <div class="kpi-grid" style="margin-bottom:14px">
+      <div class="kpi"><div class="kpi-label">Tracked Items</div><div class="kpi-val">${allRows.length}</div><div class="kpi-sub">${allRows.filter(r => r.totalBought > 0).length} with purchases</div></div>
+      <div class="kpi"><div class="kpi-label">Restock Alerts</div><div class="kpi-val ${alerts.length ? 'neg' : 'pos'}">${alerts.length}</div><div class="kpi-sub">${outCount} out · ${lowCount} low</div></div>
+      <div class="kpi"><div class="kpi-label">Total Bought</div><div class="kpi-val">฿${f2(totalSpent)}</div><div class="kpi-sub">${purchases.length} purchase log(s)</div></div>
+      <div class="kpi"><div class="kpi-label">Est. Stock Value</div><div class="kpi-val">฿${f2(totalValue)}</div><div class="kpi-sub">Remaining × Avg Cost (WAC)</div></div>
     </div>
+
+    ${(stockBrand === 'chicken' || stockBrand === 'all') ? `
+      <div style="background:#fff;border:1px solid var(--border);border-radius:12px;padding:10px 14px;margin-bottom:14px;font-size:12px;color:var(--ink-muted)">
+        <b>📏 Piece → Gram Guide (1 pack = 1,000g):</b>
+        สะโพก: 1pc=92g, 2pc=186.9g · Pop: 1pc=12g, 7pc=83.9g, 8pc=96.9g · Nugget: 1pc=21.7g, 5pc=103.3g, 6pc=124.2g, 8pc=167.1g · ชังกี้: 1pc=15g, 5pc=77.2g, 7pc=107.3g, 8pc=123g · สติ๊ก: 1pc=15g, 5pc=75.8g, 6pc=89.2g, 7pc=103g, 8pc=117g
+      </div>` : ''}
+
+    <div class="panel" style="overflow-x:auto">
+      <div class="panel-header">
+        <div>
+          <h3 style="margin:0">📊 Live Stock Ledger (${shown.length})</h3>
+          <small style="color:var(--ink-muted)">Low-stock alert triggers at ≤ 1 pack for raw ingredients, ≤ 25% pack for packaging</small>
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+          <input type="search" placeholder="Search stock…" value="${esc(stockSearch)}" oninput="stockSearch=this.value;vStock()" style="width:170px">
+          <select onchange="stockCatFilter=this.value;vStock()">
+            <option value="all" ${stockCatFilter === 'all' ? 'selected' : ''}>All Categories</option>
+            <option value="ing" ${stockCatFilter === 'ing' ? 'selected' : ''}>Raw Ingredients</option>
+            <option value="pack" ${stockCatFilter === 'pack' ? 'selected' : ''}>Packaging &amp; Utilities</option>
+          </select>
+          <select onchange="stockStatusFilter=this.value;vStock()">
+            <option value="all" ${stockStatusFilter === 'all' ? 'selected' : ''}>All Status</option>
+            <option value="alert" ${stockStatusFilter === 'alert' ? 'selected' : ''}>🚨 Needs Restock</option>
+            <option value="out" ${stockStatusFilter === 'out' ? 'selected' : ''}>🔴 Out / Negative</option>
+            <option value="low" ${stockStatusFilter === 'low' ? 'selected' : ''}>🟡 Low Stock</option>
+            <option value="ok" ${stockStatusFilter === 'ok' ? 'selected' : ''}>🟢 Healthy</option>
+          </select>
+        </div>
+      </div>
+
+      <table class="data-table">
+        <thead>
+          <tr>
+            <th>Item</th>
+            <th>Status</th>
+            <th class="n">Bought</th>
+            <th class="n">Used (Orders)</th>
+            <th class="n">Adj.</th>
+            <th class="n">Remaining</th>
+            <th class="n">WAC Cost</th>
+            <th class="n">Actions</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${shown.length ? shown.map(r => {
+            const pct = r.totalBought > 0 ? Math.max(0, Math.min(100, (r.remaining / Math.max(r.totalBought, r.reorderLevel * 2)) * 100)) : 0;
+            const barColor = r.status === 'out' ? 'var(--red)' : r.status === 'low' ? 'var(--accent)' : 'var(--green)';
+            return `<tr>
+              <td>
+                <div style="font-weight:600">${esc(r.name)}</div>
+                <small style="color:var(--ink-muted)">${r.brand === 'chicken' ? '🍗' : '🧀'} ${r.cat === 'ing' ? 'Raw' : 'Pack'} · 1 pk = ${r.packSize} ${esc(r.unit)}</small>
+              </td>
+              <td>${statusBadge(r.status)}</td>
+              <td class="n">${r2(r.totalBought)} ${esc(r.unit)}<br><small style="color:var(--ink-muted)">${f2(r.totalBought / r.packSize)} pk</small></td>
+              <td class="n">${r2(r.used)} ${esc(r.unit)}<br><small style="color:var(--ink-muted)">${f2(r.used / r.packSize)} pk</small></td>
+              <td class="n">${r.adj ? `${r.adj > 0 ? '+' : ''}${r2(r.adj)}` : '—'}</td>
+              <td class="n">
+                <b class="${r.remaining <= 0 && (r.totalBought > 0 || r.used > 0) ? 'neg' : ''}">${r2(r.remaining)} ${esc(r.unit)}</b>
+                <div style="font-size:11px;color:var(--ink-muted)">${f2(r.packsRemaining)} pk</div>
+                <div style="height:5px;width:90px;margin-left:auto;background:var(--bg);border-radius:99px;overflow:hidden;margin-top:3px">
+                  <div style="height:100%;width:${pct}%;background:${barColor}"></div>
+                </div>
+              </td>
+              <td class="n">฿${f2(r.avgCost)}/${esc(r.unit)}<br><small style="color:var(--ink-muted)">฿${f2(r.avgCost * r.packSize)}/pk</small></td>
+              <td class="n" style="white-space:nowrap">
+                <button class="btn btn-outline btn-sm" style="padding:4px 8px;font-size:11.5px" onclick="openRestockModal('${esc(r.name)}', '${r.brand}')">+ Buy</button>
+                <button class="btn btn-outline btn-sm" style="padding:4px 8px;font-size:11.5px" onclick="promptRecountStock('${esc(r.name)}', '${r.brand}')">⚖️ Count</button>
+              </td>
+            </tr>`;
+          }).join('') : '<tr><td colspan="8" style="text-align:center;padding:24px;color:var(--ink-muted)">No stock items match your filter.</td></tr>'}
+        </tbody>
+      </table>
+    </div>
+
+    <div class="panel" style="overflow-x:auto">
+      <div class="panel-header">
+        <div>
+          <h3 style="margin:0">🧾 Stock Purchase History (${purchases.length})</h3>
+          <small style="color:var(--ink-muted)">Every purchase here is summed into <b>Bought</b> and updates Weighted Average Cost (WAC)</small>
+        </div>
+        <button class="btn btn-outline btn-sm" onclick="openImportFromInvestModal()">🏦 Import from Investments</button>
+        <button class="btn btn-outline btn-sm" onclick="openBuyStockPicker()">+ Log Purchase</button>
+      </div>
+      ${purchases.length ? `
+        <table class="data-table">
+          <thead>
+            <tr><th>Date</th><th>Item</th><th class="n">Packs / Qty</th><th class="n">Total Paid</th><th class="n">Avg Cost After</th><th>Note</th><th></th></tr>
+          </thead>
+          <tbody>
+            ${purchases.map(({ row, p }) => `<tr>
+              <td>${esc(String(p[0]).slice(0, 16))}</td>
+              <td><b>${esc(p[1])}</b> <small style="color:var(--ink-muted)">${p[8] === 'chicken' ? '🍗' : '🧀'}</small></td>
+              <td class="n">+${p[2]} pk (${r2(p[3])} ${esc(p[4])})</td>
+              <td class="n"><b>฿${f2(p[5])}</b></td>
+              <td class="n">฿${f2(p[6])}/${esc(p[4])}</td>
+              <td>${p[7] ? `<span class="badge badge-neutral">${esc(p[7])}</span>` : '—'}</td>
+              <td class="n"><button class="chip" style="padding:2px 8px;font-size:11px" onclick="deletePurchaseEntry('${p[8]}', ${row}, '${esc(p[1])}')" title="Delete purchase">✕</button></td>
+            </tr>`).join('')}
+          </tbody>
+        </table>` : '<div style="text-align:center;padding:22px;color:var(--ink-muted)">No purchases logged yet. Click <b>🏦 Calculate Initial Bought from Investments</b> to import from your Investments log, or <b>+ Log Stock Purchase</b> to add new packs!</div>'}
+    </div>`;
+}
+
+const INVEST_ING_ALIASES = [
+  ['สะโพก', 'เนื้อสะโพกไก่กรอบ'],
+  ['thigh', 'เนื้อสะโพกไก่กรอบ'],
+  ['ป๊อบ', 'ไก่ป๊อบ'],
+  ['pop', 'ไก่ป๊อบ'],
+  ['นักเก็ต', 'นักเก็ต'],
+  ['nugget', 'นักเก็ต'],
+  ['ชังกี้', 'ชังกี้ไบท์'],
+  ['bite', 'ชังกี้ไบท์'],
+  ['สติ๊ก', 'Chicky Stick'],
+  ['สติก', 'Chicky Stick'],
+  ['stick', 'Chicky Stick'],
+  ['fries', 'Wegde Fries Mccain'],
+  ['เฟรนช์', 'Wegde Fries Mccain'],
+  ['ข้าว', 'ข้าวสวย'],
+  ['ครีมชีส', 'ครีมชีส'],
+  ['cream cheese', 'ครีมชีส'],
+  ['biscoff', 'Biscoff แท่ง'],
+  ['บิสคอฟ', 'Biscoff แท่ง'],
+  ['วิป', 'วิปครีม'],
+  ['ไข่', 'ไข่ไก่เบอร์ 1'],
+  ['กล่องกลม', 'กล่องกลม'],
+  ['กล่อง', 'กล่อง'],
+  ['ถุงกระดาษ', 'ถุงกระดาษ'],
+  ['ถุง', 'ถุงพลาสติก'],
+  ['ถ้วย', 'ถ้วยน้ำจิ้ม'],
+  ['ตะเกียบ', 'ตะเกียบ'],
+  ['น้ำมัน', 'ค่าน้ำมัน']
+];
+
+function guessIngredientForInvest(itemName, targetBrand) {
+  const s = String(itemName || '').trim();
+  const low = s.toLowerCase();
+  const entries = Object.entries((S && S.ing) || {}).filter(([, v]) => v.brand === targetBrand);
+  // Exact match
+  const exact = entries.find(([n]) => n.toLowerCase() === low);
+  if (exact) return exact[0];
+  // Substring match
+  const sub = entries.find(([n]) => low.includes(n.toLowerCase()) || n.toLowerCase().includes(low));
+  if (sub && s.length >= 2) return sub[0];
+  // Alias match
+  for (const [alias, ingName] of INVEST_ING_ALIASES) {
+    if (low.includes(alias) && S.ing[ingName] && S.ing[ingName].brand === targetBrand) {
+      return ingName;
+    }
+  }
+  return '';
+}
+
+function isNonStockInvestName(itemName) {
+  const low = String(itemName || '').toLowerCase();
+  return ['air fryer', 'หม้อทอด', 'equipment', 'อุปกรณ์', 'marketing', 'ads', 'โฆษณา', 'ค่าส่ง', 'mould', 'แม่พิมพ์', 'fridge', 'ตู้เย็น', 'scale', 'ตาชั่ง'].some(k => low.includes(k));
+}
+
+function openImportFromInvestModal() {
+  const importedTags = new Set((S.purchases || []).map(p => String(p[7] || '')));
+  const invList = (S.inv || [])
+    .filter(x => stockBrand === 'all' || x[3] === stockBrand)
+    .filter(x => {
+      const label = String(x[1] || '');
+      const tag = `Inv:${x[3]}#${x[4]}`;
+      // Skip items already logged via "+ Restock" or already imported
+      return !label.startsWith('Restock:') && !importedTags.has(tag);
+    });
+
+  if (!invList.length) {
+    return toast('No unimported investment entries found (check Settings → Capital Investments)');
+  }
+
+  window._invImportRows = invList.map((x, idx) => {
+    const [date, item, amt, b, rowNum] = x;
+    const guessed = isNonStockInvestName(item) ? '' : guessIngredientForInvest(item, b);
+    const ingInfo = guessed ? S.ing[guessed] : null;
+    const packPrice = ingInfo && ingInfo.price > 0 ? +ingInfo.price : 0;
+    const packSize = ingInfo ? (+ingInfo.batch || 1000) : 1000;
+    const estPacks = (packPrice > 0 && +amt > 0) ? Math.round(((+amt) / packPrice) * 100) / 100 : 1;
+    return {
+      idx,
+      checked: !!guessed,
+      date: String(date || '').slice(0, 10),
+      origItem: String(item || ''),
+      amount: +amt || 0,
+      brand: b,
+      rowNum,
+      ingName: guessed,
+      packs: estPacks,
+      packSize
+    };
+  });
+
+  renderImportFromInvestModal();
+}
+
+function renderImportFromInvestModal() {
+  const rows = window._invImportRows || [];
+  const selectedCount = rows.filter(r => r.checked && r.ingName).length;
+
+  $('modalRoot').innerHTML = `<div class="modal-backdrop" onclick="if(event.target===this)$('modalRoot').innerHTML=''">
+    <div class="modal-card" style="max-width:780px;max-height:88vh;overflow-y:auto">
+      <div class="row" style="margin-bottom:8px">
+        <h3 style="margin:0">🏦 Calculate Initial Stock from Investments</h3>
+        <button class="chip" onclick="$('modalRoot').innerHTML=''">✕</button>
+      </div>
+      <p style="font-size:12.5px;color:var(--ink-muted);margin:0 0 12px">
+        Auto-matched your <b>Capital Investments</b> log to ingredients. <b>Packs</b> are estimated from <code>Amount Paid ÷ Pack Price</code> (adjust if you bought at a promo price!). Uncheck non-stock items like equipment or ads.
+      </p>
+      <div style="overflow-x:auto">
+        <table class="data-table" style="font-size:12.5px">
+          <thead>
+            <tr>
+              <th>Use</th>
+              <th>Date / Investment Entry</th>
+              <th class="n">Paid (฿)</th>
+              <th>Map to Ingredient</th>
+              <th class="n">Packs</th>
+              <th class="n">Qty Added</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${rows.map((r, i) => {
+              const opts = Object.entries(S.ing || {}).filter(([, v]) => v.brand === r.brand);
+              const qtyAdded = Math.round((+r.packs || 0) * (+r.packSize || 1000) * 100) / 100;
+              const unit = (r.ingName && S.ing[r.ingName] && S.ing[r.ingName].unit) || 'g';
+              return `<tr>
+                <td><input type="checkbox" ${r.checked ? 'checked' : ''} onchange="updateInvImportRow(${i}, 'checked', this.checked)"></td>
+                <td>
+                  <div style="font-weight:600">${esc(r.origItem)}</div>
+                  <small style="color:var(--ink-muted)">${esc(r.date)} · ${r.brand === 'chicken' ? '🍗' : '🧀'}</small>
+                </td>
+                <td class="n">฿${f2(r.amount)}</td>
+                <td>
+                  <select style="max-width:190px;padding:4px 6px;font-size:12px" onchange="updateInvImportRow(${i}, 'ingName', this.value)">
+                    <option value="">— Skip (Not Stock) —</option>
+                    ${opts.map(([n]) => `<option value="${esc(n)}" ${r.ingName === n ? 'selected' : ''}>${esc(n)}</option>`).join('')}
+                  </select>
+                </td>
+                <td class="n"><input type="number" step="any" min="0" value="${r.packs}" style="width:68px;padding:4px 6px;font-size:12px" onchange="updateInvImportRow(${i}, 'packs', +this.value||0)"></td>
+                <td class="n">${r.ingName ? `<b>${r2(qtyAdded)} ${esc(unit)}</b>` : '—'}</td>
+              </tr>`;
+            }).join('')}
+          </tbody>
+        </table>
+      </div>
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-top:14px;flex-wrap:wrap">
+        <small style="color:var(--ink-muted)">Selected: <b>${selectedCount}</b> item(s) · Won't duplicate in Capital Investments</small>
+        <div style="display:flex;gap:8px">
+          <button class="btn btn-outline" onclick="$('modalRoot').innerHTML=''">Cancel</button>
+          <button id="impInvBtn" class="btn btn-primary" ${selectedCount ? '' : 'disabled'} onclick="submitImportFromInvest()">✅ Import as Initial Stock (${selectedCount})</button>
+        </div>
+      </div>
+    </div>
+  </div>`;
+}
+
+function updateInvImportRow(i, field, val) {
+  const r = window._invImportRows && window._invImportRows[i];
+  if (!r) return;
+  r[field] = val;
+  if (field === 'ingName') {
+    r.checked = !!val;
+    if (val && S.ing[val]) {
+      const info = S.ing[val];
+      r.packSize = +info.batch || 1000;
+      if (+info.price > 0 && r.amount > 0) {
+        r.packs = Math.round((r.amount / +info.price) * 100) / 100;
+      }
+    }
+  }
+  renderImportFromInvestModal();
+}
+
+async function submitImportFromInvest() {
+  const rows = (window._invImportRows || []).filter(r => r.checked && r.ingName && +r.packs > 0);
+  if (!rows.length) return toast('Select at least one matched stock item');
+  const btn = $('impInvBtn');
+  if (btn) { btn.disabled = true; btn.textContent = '⏳ Importing…'; }
+
+  const entries = rows.map(r => {
+    const info = S.ing[r.ingName] || { unit: 'g', batch: 1000 };
+    const packSize = +info.batch || 1000;
+    return {
+      brand: r.brand,
+      date: r.date,
+      name: r.ingName,
+      packs: +r.packs,
+      qtyAdded: Math.round((+r.packs) * packSize * 100) / 100,
+      unit: info.unit || 'g',
+      totalPaid: +r.amount,
+      note: `Inv:${r.brand}#${r.rowNum}`
+    };
+  });
+
+  try {
+    const created = await call('bulkLogPurchases', entries);
+    S.purchases = (S.purchases || []).concat(created || []);
+    saveCachedLiveState(S);
+    $('modalRoot').innerHTML = '';
+    toast(`✅ Imported ${entries.length} initial stock purchase(s) from Investments!`);
+    draw();
+  } catch (e) {
+    toast('Import failed: ' + e.message);
+    if (btn) { btn.disabled = false; btn.textContent = '✅ Import as Initial Stock'; }
+  }
+}
+
+function openBuyStockPicker() {
+  const targetBrand = stockBrand === 'all' ? brand : stockBrand;
+  const items = Object.entries((S && S.ing) || {}).filter(([, v]) => stockBrand === 'all' || v.brand === targetBrand);
+  if (!items.length) return toast('Add ingredients in Menu & Costs first');
+  $('modalRoot').innerHTML = `<div class="modal-backdrop" onclick="if(event.target===this)$('modalRoot').innerHTML=''">
+    <div class="modal-card">
+      <h3 style="margin-top:0">🛒 Log Stock Purchase</h3>
+      <p style="font-size:12.5px;color:var(--ink-muted)">Choose an ingredient or packaging item you bought to add it to stock and update WAC.</p>
+      <select id="buyStockItemSel" style="width:100%;margin:12px 0;padding:8px">
+        ${items.map(([n, v]) => `<option value="${esc(n)}::${v.brand}">${v.brand === 'chicken' ? '🍗' : '🧀'} ${esc(n)} (1 pk = ${v.batch || 1000} ${esc(v.unit || 'g')})</option>`).join('')}
+      </select>
+      <div style="display:flex;justify-content:flex-end;gap:8px">
+        <button class="btn btn-outline" onclick="$('modalRoot').innerHTML=''">Cancel</button>
+        <button class="btn btn-primary" onclick="const [n,b]=$('buyStockItemSel').value.split('::');openRestockModal(n,b)">Next →</button>
+      </div>
+    </div>
+  </div>`;
+}
+
+async function promptRecountStock(name, b) {
+  const row = computeStockLedger(b).find(r => r.name === name);
+  if (!row) return;
+  const val = prompt(`Physical count for ${name} (${row.unit}).\nCurrent calculated: ${r2(row.remaining)} ${row.unit} (Bought ${r2(row.totalBought)} − Used ${r2(row.used)} + Adj ${r2(row.adj)})\nEnter actual remaining quantity:`, r2(row.remaining));
+  if (val === null || val === '' || isNaN(+val)) return;
+  const newAdj = Math.round(((+val) - (row.totalBought - row.used)) * 100) / 100;
+  try {
+    await call('setStockAdjustment', b, name, newAdj);
+    if (!S.stock) S.stock = {};
+    S.stock[name] = {
+      ...(S.stock[name] || { brand: b, unit: row.unit, packSize: row.packSize, avgCost: row.avgCost }),
+      adj: newAdj,
+      updated: new Date().toLocaleString('sv', { timeZone: 'Asia/Bangkok' })
+    };
+    saveCachedLiveState(S);
+    toast(`✅ ${name} adjusted to ${r2(+val)} ${row.unit} (Adj: ${newAdj >= 0 ? '+' : ''}${r2(newAdj)})`);
+    draw();
+  } catch (e) { toast(e.message); }
+}
+
+async function deletePurchaseEntry(b, rowIdx, name) {
+  if (!confirm(`Delete this purchase entry for ${name}? Remaining stock and avg cost will recalculate automatically.`)) return;
+  try {
+    await call('deletePurchase', b, rowIdx);
+    S.purchases = (S.purchases || []).filter((p, idx) => {
+      const r = p[9] || (idx + 2);
+      return !(p[8] === b && r === +rowIdx);
+    });
+    saveCachedLiveState(S);
+    toast(`✅ Removed purchase entry for ${name}`);
+    draw();
+  } catch (e) { toast(e.message); }
+}
+
+function renderIngCostRow(name, v) {
+  return `<div class="set-row" style="padding:8px 0">
+    <div><div style="font-weight:600;font-size:13.5px">${esc(name)}</div><div style="font-size:11.5px;color:var(--ink-muted)">Unit cost: <b>฿${f2(v.cost)}</b> / ${esc(v.unit || 'unit')} · 1 pk = ${v.batch || 1000} ${esc(v.unit || 'unit')}</div></div>
+    <div class="input-unit"><span>฿</span><input type="number" step="any" value="${v.price}" style="width:85px" onchange="updateIngPrice('${esc(name)}', '${v.brand}', this.value)"></div>
   </div>`;
 }
 
@@ -1873,10 +2353,10 @@ function renderRecentPurchasesSection(targetBrand) {
 
 function openRestockModal(name, b) {
   const v = S.ing[name] || { batch: 1000, unit: 'g', cost: 0 };
-  const stk = S.stock && S.stock[name];
-  const oldQty = stk ? Math.max(0, +stk.qty || 0) : 0;
-  const packSize = (stk && stk.packSize) || v.batch || 1000;
-  const oldCost = (stk && stk.avgCost) || v.cost || 0;
+  const ledgerRow = computeStockLedger(b).find(r => r.name === name);
+  const oldQty = ledgerRow ? Math.max(0, ledgerRow.remaining) : 0;
+  const packSize = (ledgerRow && ledgerRow.packSize) || v.batch || 1000;
+  const oldCost = (ledgerRow && ledgerRow.avgCost) || v.cost || 0;
 
   $('modalRoot').innerHTML = `<div class="modal-backdrop" onclick="if(event.target===this)$('modalRoot').innerHTML=''">
     <div class="modal-card">
@@ -1938,7 +2418,7 @@ async function submitRestock(name, b) {
     S.stock[name] = { brand: b, qty: res.qty, unit: v.unit || 'g', packSize: v.batch || 1000, avgCost: res.avgCost, updated: nowStr };
     if (S.ing[name]) { S.ing[name].cost = res.avgCost; S.ing[name].price = res.price; }
     S.purchases = S.purchases || [];
-    S.purchases.push([nowStr, name, packs, packs * (v.batch || 1000), v.unit || 'g', paid, res.avgCost, note, b]);
+    S.purchases.push([nowStr, name, packs, packs * (v.batch || 1000), v.unit || 'g', paid, res.avgCost, note, b, res.row || (S.purchases.length + 2)]);
 
     if (syncInvest && paid > 0) {
       const dateOnly = nowStr.slice(0, 10);
@@ -1950,7 +2430,7 @@ async function submitRestock(name, b) {
     saveCachedLiveState(S);
     $('modalRoot').innerHTML = '';
     toast(`✅ Restocked ${name}! Avg cost: ฿${f2(res.avgCost)}/${v.unit || 'g'}${syncInvest ? ' · Added to Investments' : ''}`);
-    vMenu();
+    draw();
   } catch (e) {
     toast('Restock failed: ' + e.message);
     if (btn) { btn.disabled = false; btn.textContent = '💾 Save Restock & Update WAC'; }
