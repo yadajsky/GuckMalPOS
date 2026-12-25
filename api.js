@@ -74,6 +74,53 @@ function createLocalSeedState() {
   return { menu, ing, sales: [], cancelled: [], set: { ...DEFAULT_SETTINGS }, inv: [], stock: {}, purchases: [] };
 }
 
+function applyInitialChickenPurchasesLocal(db) {
+  if (typeof INITIAL_CHICKEN_PURCHASES === 'undefined' || !Array.isArray(INITIAL_CHICKEN_PURCHASES)) {
+    return { addedPurchases: 0, addedInvestments: 0 };
+  }
+  db.purchases = db.purchases || [];
+  db.inv = db.inv || [];
+  const existingPur = new Set(db.purchases.map(p => {
+    const m = String(p[7] || '').match(/Init#\d+/);
+    return m ? m[0] : '';
+  }).filter(Boolean));
+  const existingInv = new Set(db.inv.map(x => {
+    const m = String(x[1] || '').match(/Init#\d+/);
+    return m ? m[0] : '';
+  }).filter(Boolean));
+
+  let addedPurchases = 0, addedInvestments = 0;
+  INITIAL_CHICKEN_PURCHASES.forEach(e => {
+    const unitCost = e.qtyAdded > 0 ? e.totalFull / e.qtyAdded : 0;
+    if (!existingPur.has(e.id)) {
+      db.purchases.push([e.date, e.name, e.packs, e.qtyAdded, e.unit, e.totalFull, unitCost, `${e.id} · ${e.raw} (ลดเหลือ ฿${e.totalNet})`, 'chicken', db.purchases.length + 2]);
+      addedPurchases++;
+    }
+    if (!existingInv.has(e.id)) {
+      db.inv.push([e.date, `${e.name} (${e.packs} pk) [${e.id}]`, e.totalNet, 'chicken', db.inv.length + 2]);
+      addedInvestments++;
+    }
+  });
+
+  // Recompute WAC from full price for local ing table
+  const agg = {};
+  db.purchases.forEach(p => {
+    if (p[8] !== 'chicken' || !p[1]) return;
+    if (!agg[p[1]]) agg[p[1]] = { qty: 0, paid: 0 };
+    agg[p[1]].qty += (+p[3] || 0);
+    agg[p[1]].paid += (+p[5] || 0);
+  });
+  Object.entries(agg).forEach(([name, a]) => {
+    if (db.ing[name] && a.qty > 0) {
+      const wac = a.paid / a.qty;
+      db.ing[name].cost = wac;
+      db.ing[name].price = Math.round(wac * (db.ing[name].batch || 1) * 100) / 100;
+    }
+  });
+
+  return { addedPurchases, addedInvestments };
+}
+
 function loadLocalDB() {
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
@@ -85,11 +132,14 @@ function loadLocalDB() {
         parsed.sales = parsed.sales || [];
         parsed.stock = parsed.stock || {};
         parsed.purchases = parsed.purchases || [];
+        const res = applyInitialChickenPurchasesLocal(parsed);
+        if (res.addedPurchases || res.addedInvestments) saveLocalDB(parsed);
         return parsed;
       }
     }
   } catch (e) {}
   const fresh = createLocalSeedState();
+  applyInitialChickenPurchasesLocal(fresh);
   saveLocalDB(fresh);
   return fresh;
 }
@@ -233,6 +283,12 @@ const LocalAPI = {
     });
     saveLocalDB(db);
     return created;
+  },
+  seedChickenPurchases: () => {
+    const db = loadLocalDB();
+    const res = applyInitialChickenPurchasesLocal(db);
+    saveLocalDB(db);
+    return res;
   },
   deletePurchase: (brand, rowIdx) => {
     const db = loadLocalDB();
