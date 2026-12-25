@@ -95,7 +95,8 @@ function include(filename) {
 // Whitelist of functions the frontend is allowed to call via doPost.
 const ALLOWED_FN = [
   'getState', 'saveOrder', 'deleteOrder', 'cancelOrder', 'replaceOrder',
-  'restoreOrder', 'saveIng', 'addIng', 'logPurchase', 'bulkLogPurchases', 'deletePurchase',
+  'restoreOrder', 'saveIng', 'addIng', 'logPurchase', 'bulkLogPurchases',
+  'seedChickenPurchases', 'deletePurchase',
   'adjustStock', 'setStockAdjustment', 'bulkAdjustStock',
   'saveSet', 'addMenu', 'updateMenu', 'addInvest', 'delInvest', 'savePrice'
 ];
@@ -725,6 +726,101 @@ function bulkLogPurchases(entries) {
   });
   clearCache_();
   return created;
+}
+
+// Initial chicken purchase ledger (full price -> POS_Purchases/Stock/WAC, discounted price -> POS_Investments)
+const INITIAL_CHICKEN_PURCHASES_ = [
+  { id: 'Init#01', date: '2026-10-23', raw: 'กล่องเบอร์เกอร์คราฟท์ Burger Box B (50 ใบ)', name: 'กล่อง', packs: 1, packSize: 50, qtyAdded: 50, unit: 'pc', totalFull: 110, totalNet: 87 },
+  { id: 'Init#02', date: '2026-10-23', raw: 'ตะเกียบซองกระดาษ ismore สีดำ (100 คู่)', name: 'ตะเกียบ', packs: 1, packSize: 100, qtyAdded: 100, unit: 'pair', totalFull: 51, totalNet: 50 },
+  { id: 'Init#03', date: '2026-10-23', raw: 'ถ้วยน้ำจิ้มฝาติด ตราแมว 2oz (50 ชิ้น)', name: 'ถ้วยน้ำจิ้ม', packs: 1, packSize: 50, qtyAdded: 50, unit: 'pc', totalFull: 23, totalNet: 17 },
+  { id: 'Init#04', date: '2026-10-23', raw: 'ถุงหูหิ้วใสไฮโซ LL 6x14 นิ้ว (50 ใบ)', name: 'ถุงพลาสติก', packs: 1, packSize: 50, qtyAdded: 50, unit: 'pc', totalFull: 39, totalNet: 39 },
+  { id: 'Init#05', date: '2026-11-01', raw: 'แมคเคน มันฝรั่งเวดจ์ผับสไตล์ 750 ก.', name: 'Wegde Fries Mccain', packs: 1, packSize: 750, qtyAdded: 750, unit: 'g', totalFull: 211, totalNet: 180 },
+  { id: 'Init#06', date: '2026-11-02', raw: 'ซันแวลเล่ย์ นักเก็ตไก่', name: 'นักเก็ต', packs: 1, packSize: 1000, qtyAdded: 1000, unit: 'g', totalFull: 209, totalNet: 209 },
+  { id: 'Init#07', date: '2026-11-02', raw: 'ซันแวลเล่ย์ ชิกเก้นสติ๊ก 1 กก.', name: 'Chicky Stick', packs: 1, packSize: 1000, qtyAdded: 1000, unit: 'g', totalFull: 209, totalNet: 209 },
+  { id: 'Init#08', date: '2026-11-02', raw: 'ซันแวลเล่ย์ ชังค์กี้ไบท์ (1 แถม 1 ราคา 229 บาท หาร 2)', name: 'ชังกี้ไบท์', packs: 2, packSize: 1000, qtyAdded: 2000, unit: 'g', totalFull: 229, totalNet: 229 },
+  { id: 'Init#09', date: '2026-11-02', raw: 'ซันแวลเล่ย์ เนื้อสะโพกไก่กรอบ 1 กก.', name: 'เนื้อสะโพกไก่กรอบ', packs: 1, packSize: 1000, qtyAdded: 1000, unit: 'g', totalFull: 189, totalNet: 184 },
+  { id: 'Init#10', date: '2026-11-02', raw: 'ซันแวลเล่ย์ ไก่ป๊อป รสดั้งเดิม 1 กก.', name: 'ไก่ป๊อบ', packs: 1, packSize: 1000, qtyAdded: 1000, unit: 'g', totalFull: 169, totalNet: 169 },
+  { id: 'Init#11', date: '2026-11-14', raw: 'ซันแวลเล่ย์ ไก่ป๊อปดั้งเดิม 1 กก.', name: 'ไก่ป๊อบ', packs: 1, packSize: 1000, qtyAdded: 1000, unit: 'g', totalFull: 169, totalNet: 164 },
+  { id: 'Init#12', date: '2026-11-14', raw: 'ซันแวลเล่ย์ ไก่ทอดแช่แข็ง 1 กก. สะโพกไก่กรอบ', name: 'เนื้อสะโพกไก่กรอบ', packs: 1, packSize: 1000, qtyAdded: 1000, unit: 'g', totalFull: 199, totalNet: 182 },
+  { id: 'Init#13', date: '2026-11-14', raw: 'ซันแวลเล่ย์ นักเก็ตไก่ 1 กก.', name: 'นักเก็ต', packs: 1, packSize: 1000, qtyAdded: 1000, unit: 'g', totalFull: 195, totalNet: 178 },
+  { id: 'Init#14', date: '2026-11-14', raw: 'ถ้วยน้ำจิ้มฝาติด ตราแมว 2oz (50 ชิ้น)', name: 'ถ้วยน้ำจิ้ม', packs: 1, packSize: 50, qtyAdded: 50, unit: 'pc', totalFull: 23, totalNet: 17 },
+  { id: 'Init#15', date: '2026-11-18', raw: 'ซันแวลเล่ย์ ชิกเก้นสติ๊ก 1 กก.', name: 'Chicky Stick', packs: 1, packSize: 1000, qtyAdded: 1000, unit: 'g', totalFull: 229, totalNet: 194 },
+  { id: 'Init#16', date: '2026-11-25', raw: 'กล่องเบอร์เกอร์คราฟท์ Burger Box B (50 ใบ)', name: 'กล่อง', packs: 1, packSize: 50, qtyAdded: 50, unit: 'pc', totalFull: 110, totalNet: 77 },
+  { id: 'Init#17', date: '2026-11-28', raw: 'ซันแวลเล่ย์ ชังค์กี้ไบท์ 1000 ก.', name: 'ชังกี้ไบท์', packs: 1, packSize: 1000, qtyAdded: 1000, unit: 'g', totalFull: 229, totalNet: 204 },
+  { id: 'Init#18', date: '2026-12-04', raw: 'ซันแวลเล่ย์ เนื้อสะโพกไก่กรอบแช่แข็ง 1 กก.', name: 'เนื้อสะโพกไก่กรอบ', packs: 1, packSize: 1000, qtyAdded: 1000, unit: 'g', totalFull: 189, totalNet: 188.5 },
+  { id: 'Init#19', date: '2026-12-04', raw: 'ซันแวลเล่ย์ นักเก็ตไก่แช่แข็ง 1 กก.', name: 'นักเก็ต', packs: 1, packSize: 1000, qtyAdded: 1000, unit: 'g', totalFull: 169, totalNet: 168.5 },
+  { id: 'Init#20', date: '2026-12-16', raw: 'ซันแวลเล่ย์ ชิกเก้นสติ๊กแช่แข็ง 1000 ก.', name: 'Chicky Stick', packs: 1, packSize: 1000, qtyAdded: 1000, unit: 'g', totalFull: 179, totalNet: 173 }
+];
+
+function seedChickenPurchases() {
+  const b = 'chicken';
+  const s = ss_(b);
+  const purSheet = tab_(b, 'POS_Purchases', PURH);
+  const invSheet = tab_(b, 'POS_Investments', IH);
+  const costSheet = s.getSheetByName('Cost');
+
+  const existingPurNotes = {};
+  purSheet.getDataRange().getValues().slice(1).forEach(r => {
+    const note = String(r[7] || '');
+    const m = note.match(/Init#\d+/);
+    if (m) existingPurNotes[m[0]] = true;
+  });
+
+  const existingInvTags = {};
+  invSheet.getDataRange().getValues().slice(1).forEach(r => {
+    const item = String(r[1] || '');
+    const m = item.match(/Init#\d+/);
+    if (m) existingInvTags[m[0]] = true;
+  });
+
+  const purToAdd = [];
+  const invToAdd = [];
+  INITIAL_CHICKEN_PURCHASES_.forEach(e => {
+    const unitCost = e.qtyAdded > 0 ? e.totalFull / e.qtyAdded : 0;
+    if (!existingPurNotes[e.id]) {
+      purToAdd.push([e.date, e.name, e.packs, e.qtyAdded, e.unit, e.totalFull, unitCost, e.id + ' · ' + e.raw + ' (ลดเหลือ ฿' + e.totalNet + ')']);
+    }
+    if (!existingInvTags[e.id]) {
+      invToAdd.push([e.date, e.name + ' (' + e.packs + ' pk) [' + e.id + ']', e.totalNet]);
+    }
+  });
+
+  if (purToAdd.length) {
+    const startPur = purSheet.getLastRow() + 1;
+    purSheet.getRange(startPur, 1, purToAdd.length, 1).setNumberFormat('@');
+    purSheet.getRange(startPur, 1, purToAdd.length, PURH.length).setValues(purToAdd);
+  }
+  if (invToAdd.length) {
+    const startInv = invSheet.getLastRow() + 1;
+    invSheet.getRange(startInv, 1, invToAdd.length, 1).setNumberFormat('@');
+    invSheet.getRange(startInv, 1, invToAdd.length, IH.length).setValues(invToAdd);
+  }
+
+  // Update Cost sheet with Weighted Average Cost computed from FULL price
+  if (costSheet) {
+    const allPur = purSheet.getDataRange().getValues().slice(1);
+    const agg = {};
+    allPur.forEach(r => {
+      if (!r[1]) return;
+      if (!agg[r[1]]) agg[r[1]] = { qty: 0, paid: 0 };
+      agg[r[1]].qty += (+r[3] || 0);
+      agg[r[1]].paid += (+r[5] || 0);
+    });
+    const cVals = costSheet.getDataRange().getValues();
+    for (let i = 1; i < cVals.length; i++) {
+      const name = cVals[i][0];
+      if (agg[name] && agg[name].qty > 0) {
+        const wac = agg[name].paid / agg[name].qty;
+        const batch = +cVals[i][2] || 1;
+        costSheet.getRange(i + 1, 2).setValue(Math.round(wac * batch * 100) / 100);
+        const cCell = costSheet.getRange(i + 1, 5);
+        if (!cCell.getFormula()) cCell.setValue(wac);
+      }
+    }
+  }
+
+  clearCache_();
+  return { addedPurchases: purToAdd.length, addedInvestments: invToAdd.length };
 }
 
 function deletePurchase(brand, rowIdx) {

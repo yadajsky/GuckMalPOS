@@ -1940,6 +1940,7 @@ function vStock() {
           <button class="brand-pill ${stockBrand === 'chicken' ? 'on' : ''}" onclick="stockBrand='chicken';vStock()">🍗 Chicken</button>
           <button class="brand-pill ${stockBrand === 'cheesecake' ? 'on' : ''}" onclick="stockBrand='cheesecake';vStock()">🧀 Cheesecake</button>
         </div>
+        <button class="btn btn-outline btn-sm" onclick="syncInitialChickenPurchases()" id="seedPurBtn">⚡ Sync 20 Provided Purchases</button>
         <button class="btn btn-outline btn-sm" onclick="openImportFromInvestModal()">🏦 Calculate Initial Bought from Investments</button>
         <button class="btn btn-primary btn-sm" onclick="openBuyStockPicker()">+ Log Stock Purchase</button>
       </div>
@@ -2314,6 +2315,19 @@ async function promptRecountStock(name, b) {
     toast(`✅ ${name} adjusted to ${r2(+val)} ${row.unit} (Adj: ${newAdj >= 0 ? '+' : ''}${r2(newAdj)})`);
     draw();
   } catch (e) { toast(e.message); }
+}
+
+async function syncInitialChickenPurchases() {
+  const btn = $('seedPurBtn');
+  if (btn) { btn.disabled = true; btn.textContent = '⏳ Syncing…'; }
+  try {
+    const res = await call('seedChickenPurchases');
+    await refreshAndRender(vStock);
+    toast(`✅ Synced! +${res.addedPurchases} stock purchase(s) (ราคาเต็ม) & +${res.addedInvestments} investment(s) (ราคาหลังลด)`);
+  } catch (e) {
+    toast('Sync failed: ' + e.message);
+    if (btn) { btn.disabled = false; btn.textContent = '⚡ Sync 20 Provided Purchases'; }
+  }
 }
 
 async function deletePurchaseEntry(b, rowIdx, name) {
